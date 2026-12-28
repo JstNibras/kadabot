@@ -18,3 +18,15 @@ A customer shares a post or types a product name. KadaBot checks the stock, take
 ## Built with
 
 MongoDB, Express, React and Node.js (20 or newer).
+
+## Run it on your computer
+
+You need Node.js 20 or newer and MongoDB, either on your computer or on MongoDB Atlas.
+
+```bash
+npm run setup     # installs packages and creates server/.env with fresh secret keys
+npm start         # http://localhost:4000/api/health
+npm test
+```
+
+For Atlas, change `MONGO_URL` in `server/.env` before starting.
