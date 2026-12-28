@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
-    "setup": "npm --prefix server install",
+    "setup": "npm --prefix server install && node scripts/make-env.mjs",
     "start": "npm --prefix server start",
     "dev:server": "npm --prefix server run dev",
     "test": "npm --prefix server test"
