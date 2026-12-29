@@ -26,3 +26,24 @@ test('an email has one login, whatever its capitals, and the password hash stays
   await assert.rejects(M.User.create({ email: 'owner@example.com', passwordHash: 'x' }), twice);
   assert.equal((await M.User.findOne({ email: 'owner@example.com' })).passwordHash, undefined);
 });
+
+test('stock can never be saved below zero', async () => {
+  const shop = await M.Shop.create({ name: 'Shoes' });
+  await assert.rejects(M.Product.create({ shop: shop._id, name: 'Runner', price: 149900, variants: [{ label: '8', available: -1 }] }), /available/);
+  const p = await M.Product.create({ shop: shop._id, name: 'Runner', price: 149900, variants: [{ label: '8', available: 1 }] });
+  assert.equal(p.optionName, 'Size');
+  assert.equal(p.variants[0].reserved, 0);
+});
+
+test('one chat for each customer, and a message that Meta sends twice is kept once', async () => {
+  const shop = await M.Shop.create({ name: 'Chats' });
+  const who = { shop: shop._id, channel: 'instagram', customerId: 'c1' };
+  const conv = await M.Conversation.create(who);
+  assert.equal(conv.mode, 'bot');
+  await assert.rejects(M.Conversation.create(who), twice);
+  await M.Conversation.create({ ...who, channel: 'whatsapp' });
+  const msg = { shop: shop._id, conversation: conv._id, from: 'customer', text: 'Ithu undo?' };
+  await M.Message.create({ ...msg, externalId: 'm1' });
+  await assert.rejects(M.Message.create({ ...msg, externalId: 'm1' }), twice);
+  await M.Message.create([msg, msg]); // messages without an outside id may repeat
+});
