@@ -94,9 +94,69 @@ const messageSchema = new Schema({
 }, { timestamps: true });
 messageSchema.index({ shop: 1, externalId: 1 }, { unique: true, partialFilterExpression: { externalId: { $type: 'string' } } });
 
+export const ORDER_STATUS = ['draft', 'awaiting_payment', 'payment_review', 'paid', 'packed', 'shipped', 'delivered', 'expired', 'cancelled', 'paid_no_stock'];
+const orderSchema = new Schema({
+  shop: shopRef,
+  conversation: ref('Conversation'),
+  number: { type: Number, required: true },
+  isTest: { type: Boolean, default: false },
+  channel: String,
+  product: ref('Product'),
+  productName: String,
+  variantId: Schema.Types.ObjectId,
+  variantLabel: String,
+  qty: { type: Number, default: 1 },
+  price: Number,
+  shippingFee: { type: Number, default: 0 },
+  total: Number,
+  status: { type: String, enum: ORDER_STATUS, default: 'draft' },
+  holdUntil: Date,
+  remindedAt: Date,
+  contact: { name: String, phone: String, address: String, pincode: String },
+  payment: { provider: String, linkId: { type: String }, url: String, paymentId: String, amountPaid: Number, paidAt: Date, attempts: { type: Number, default: 0 } },
+  tracking: String,
+}, { timestamps: true });
+orderSchema.index({ shop: 1, number: 1 }, { unique: true });
+orderSchema.index({ status: 1, holdUntil: 1 });
+orderSchema.index({ 'payment.linkId': 1 });
+
+// What customers asked for: feeds the reports.
+const eventSchema = new Schema({
+  shop: shopRef,
+  type: { type: String, enum: ['asked_product', 'chose_variant', 'sold_out', 'not_understood'], required: true },
+  conversation: ref('Conversation'),
+  product: ref('Product'),
+  label: String,
+  text: String,
+}, { timestamps: true });
+
+const waitSchema = new Schema({
+  shop: shopRef, conversation: ref('Conversation'), product: ref('Product'),
+  variantId: Schema.Types.ObjectId, label: String,
+  status: { type: String, enum: ['waiting', 'notified', 'window_closed'], default: 'waiting' },
+}, { timestamps: true });
+waitSchema.index({ conversation: 1, variantId: 1 }, { unique: true });
+
+const unknownPostSchema = new Schema({ shop: shopRef, mediaId: String, title: String, url: String, count: { type: Number, default: 1 }, resolved: { type: Boolean, default: false } }, { timestamps: true });
+unknownPostSchema.index({ shop: 1, mediaId: 1 }, { unique: true });
+
+// Webhooks are saved first and processed after, so a crash does not lose a customer message.
+const inboxSchema = new Schema({
+  source: { type: String, enum: ['instagram', 'whatsapp'] }, body: Schema.Types.Mixed,
+  status: { type: String, enum: ['new', 'working', 'done', 'failed'], default: 'new', index: true },
+  tries: { type: Number, default: 0 }, error: String,
+  createdAt: { type: Date, default: Date.now, expires: 60 * 60 * 24 * 7 },
+  startedAt: Date,
+});
+
 export const Shop = model('Shop', shopSchema);
 export const User = model('User', userSchema);
 export const Product = model('Product', productSchema);
 export const Conversation = model('Conversation', conversationSchema);
 export const Message = model('Message', messageSchema);
+export const Order = model('Order', orderSchema);
+export const Event = model('Event', eventSchema);
+export const Wait = model('Wait', waitSchema);
+export const UnknownPost = model('UnknownPost', unknownPostSchema);
+export const Inbox = model('Inbox', inboxSchema);
 export const SHOP_SECRETS = '+payment.razorpayKeySecret +payment.razorpayWebhookSecret +instagram.token +whatsapp.token';

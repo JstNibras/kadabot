@@ -47,3 +47,23 @@ test('one chat for each customer, and a message that Meta sends twice is kept on
   await assert.rejects(M.Message.create({ ...msg, externalId: 'm1' }), twice);
   await M.Message.create([msg, msg]); // messages without an outside id may repeat
 });
+
+test('order numbers are unique inside a shop, and only known steps are allowed', async () => {
+  const [a, b] = await M.Shop.create([{ name: 'A' }, { name: 'B' }]);
+  const order = await M.Order.create({ shop: a._id, number: 1001 });
+  assert.equal(order.status, 'draft');
+  await assert.rejects(M.Order.create({ shop: a._id, number: 1001 }), twice);
+  await M.Order.create({ shop: b._id, number: 1001 });
+  await assert.rejects(M.Order.create({ shop: a._id, number: 1002, status: 'lost' }), /status/);
+});
+
+test('a customer is on the waiting list once, and an unknown post is listed once', async () => {
+  const shop = await M.Shop.create({ name: 'Lists' });
+  const conv = await M.Conversation.create({ shop: shop._id, channel: 'sim', customerId: 'c1' });
+  const wait = { shop: shop._id, conversation: conv._id, variantId: conv._id, label: '8' };
+  await M.Wait.create(wait);
+  await assert.rejects(M.Wait.create(wait), twice);
+  await M.UnknownPost.create({ shop: shop._id, mediaId: 'p1' });
+  await assert.rejects(M.UnknownPost.create({ shop: shop._id, mediaId: 'p1' }), twice);
+  assert.equal((await M.Inbox.create({ source: 'instagram', body: {} })).status, 'new');
+});
