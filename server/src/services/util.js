@@ -23,3 +23,18 @@ export function hmacOk(rawBody, secret, given) {
   const got = Buffer.from(String(given).replace(/^sha256=/, ''));
   return want.length === got.length && crypto.timingSafeEqual(want, got);
 }
+
+// Runs jobs for the same key one after another. Enough for one server process;
+// with several processes move this to Redis.
+const tails = new Map();
+export function withLock(name, fn) {
+  const run = (tails.get(name) || Promise.resolve()).then(fn);
+  const tail = run.catch(() => {});
+  tails.set(name, tail);
+  tail.then(() => tails.get(name) === tail && tails.delete(name));
+  return run;
+}
+
+export const rupees = (paise) => '₹' + (paise / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+export const minutes = (n) => new Date(Date.now() + n * 60_000);
+export const days = (n) => new Date(Date.now() + n * 86_400_000);
