@@ -26,7 +26,7 @@ You need Node.js 20 or newer and MongoDB, either on your computer or on MongoDB 
 ```bash
 npm run setup     # installs packages and creates server/.env with fresh secret keys
 npm start         # http://localhost:4000/api/health
-npm test
+npm test          # needs MongoDB running; uses a separate database, kadabot_test
 ```
 
 For Atlas, change `MONGO_URL` in `server/.env` before starting.
