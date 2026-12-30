@@ -1,9 +1,14 @@
 import { Router } from 'express';
+import { z } from 'zod';
 import { config, PLANS } from '../config.js';
-import { Shop, SHOP_SECRETS } from '../models.js';
-import { subscriptionOk } from '../services/billing.js';
+import { Shop, Product, UnknownPost, SHOP_SECRETS } from '../models.js';
+import { planOf, subscriptionOk } from '../services/billing.js';
 
 export const shop = Router();
+const id = z.string().regex(/^[a-f\d]{24}$/i, 'Not found');
+const text = (max) => z.string().trim().max(max);
+const bad = (res, status, error) => res.status(status).json({ error });
+const mine = (req, extra = {}) => ({ _id: id.parse(req.params.id), shop: req.shop._id, ...extra });
 
 function view(s) {
   const o = s.toObject();
@@ -21,4 +26,56 @@ shop.get('/me', async (req, res) => {
     email: req.user.email, role: req.user.role, shop: view(s), plans: PLANS, demo: config.demo,
     setup: { instagramLogin: Boolean(config.meta.igAppId && config.meta.igAppSecret), razorpayWebhook: `${config.publicUrl}/webhooks/razorpay/${s._id}`, billing: Boolean(config.billing.keyId) },
   });
+});
+
+// ---------- Products and stock ----------
+const productBody = z.object({
+  name: text(100).min(2, 'Enter a product name'), price: z.number().int().min(100, 'Enter a price of at least ₹1').max(100_000_000), description: text(1000).optional(),
+  imageUrl: z.union([z.url({ protocol: /^https?$/ }), z.literal('')]).optional(), keywords: z.array(text(40).min(1)).max(20).default([]),
+  optionName: text(20).min(1).default('Size'), igMediaIds: z.array(text(100).min(1)).max(50).default([]),
+  variants: z.array(z.object({ id: id.optional(), label: text(20).min(1, 'Every size needs a name'), available: z.number().int().min(0).max(100_000).optional() })).min(1, 'Add at least one size').max(60)
+    .refine((v) => new Set(v.map((x) => x.label.toLowerCase())).size === v.length, 'Two sizes have the same name'),
+});
+shop.get('/products', async (req, res) => res.json(await Product.find({ shop: req.shop._id, active: true }).sort('-createdAt')));
+shop.post('/products', async (req, res) => {
+  const d = productBody.parse(req.body);
+  const max = planOf(req.shop).maxProducts;
+  if ((await Product.countDocuments({ shop: req.shop._id, active: true })) >= max) return bad(res, 403, `Your plan allows ${max} products`);
+  const p = await Product.create({ ...d, shop: req.shop._id, variants: d.variants.map((v) => ({ label: v.label, available: v.available || 0 })) });
+  await UnknownPost.updateMany({ shop: req.shop._id, mediaId: { $in: d.igMediaIds } }, { resolved: true });
+  res.status(201).json(p);
+});
+// Stock numbers of existing sizes are ignored here: they change only through /stock, so a slow edit cannot undo a sale.
+shop.put('/products/:id', async (req, res) => {
+  const d = productBody.parse(req.body);
+  const p = await Product.findOne(mine(req, { active: true }));
+  if (!p) return bad(res, 404, 'Product not found');
+  const keep = new Set(d.variants.map((v) => v.id).filter(Boolean));
+  const gone = p.variants.filter((v) => !keep.has(String(v._id)));
+  if (gone.some((v) => v.reserved > 0)) return bad(res, 409, 'A size you removed is held for a customer right now');
+  const { variants, ...rest } = d;
+  await Product.updateOne({ _id: p._id }, { $set: rest });
+  for (const v of variants.filter((x) => x.id)) await Product.updateOne({ _id: p._id, 'variants._id': v.id }, { $set: { 'variants.$.label': v.label } });
+  if (gone.length) await Product.updateOne({ _id: p._id }, { $pull: { variants: { _id: { $in: gone.map((v) => v._id) }, reserved: 0 } } });
+  const added = variants.filter((x) => !x.id).map((v) => ({ label: v.label, available: v.available || 0 }));
+  if (added.length) await Product.updateOne({ _id: p._id }, { $push: { variants: { $each: added } } });
+  await UnknownPost.updateMany({ shop: req.shop._id, mediaId: { $in: d.igMediaIds } }, { resolved: true });
+  res.json(await Product.findById(p._id));
+});
+shop.delete('/products/:id', async (req, res) => {
+  const r = await Product.updateOne(mine(req), { active: false, igMediaIds: [] });
+  r.matchedCount ? res.json({ ok: true }) : bad(res, 404, 'Product not found');
+});
+shop.get('/unknown-posts', async (req, res) => res.json(await UnknownPost.find({ shop: req.shop._id, resolved: false }).sort('-count').limit(30)));
+shop.post('/unknown-posts/:id/link', async (req, res) => {
+  const { productId } = z.object({ productId: id.nullable() }).parse(req.body);
+  const post = await UnknownPost.findOne(mine(req));
+  if (!post) return bad(res, 404, 'Post not found');
+  if (productId) {
+    const r = await Product.updateOne({ _id: productId, shop: req.shop._id, active: true }, { $addToSet: { igMediaIds: post.mediaId } });
+    if (!r.matchedCount) return bad(res, 404, 'Product not found');
+  }
+  post.resolved = true;
+  await post.save();
+  res.json({ ok: true });
 });

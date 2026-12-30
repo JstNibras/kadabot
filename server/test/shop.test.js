@@ -1,0 +1,41 @@
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { M, start, stop, serve } from './setup.js';
+
+let web;
+before(async () => { await start(); web = await serve(); });
+after(async () => { web.close(); await stop(); });
+const shoe = { name: 'Blue shoe', price: 50000, variants: [{ label: '8', available: 3 }] };
+
+test('add, change and remove a product', async () => {
+  const a = await web.owner('adds');
+  const p = (await a('POST', '/api/products', shoe)).data;
+  assert.equal((await a('POST', '/api/products', { ...shoe, variants: [{ label: 'M' }, { label: 'm' }] })).status, 400); // same size twice
+  const old = p.variants[0]._id;
+  // A stock number sent with an edit is ignored, so a slow edit cannot undo a sale.
+  const changed = (await a('PUT', `/api/products/${p._id}`, { ...shoe, name: 'Sky shoe', variants: [{ id: old, label: '8 UK', available: 99 }, { label: '9', available: 2 }] })).data;
+  assert.deepEqual([changed.name, ...changed.variants.map((v) => `${v.label}: ${v.available}`)], ['Sky shoe', '8 UK: 3', '9: 2']);
+  await M.Product.updateOne({ _id: p._id, 'variants._id': old }, { 'variants.$.reserved': 1 });
+  assert.equal((await a('PUT', `/api/products/${p._id}`, { ...shoe, variants: [{ label: '9' }] })).status, 409); // held for a customer
+  assert.equal((await a('DELETE', `/api/products/${p._id}`)).status, 200);
+  assert.equal((await a('GET', '/api/products')).data.length, 0);
+});
+
+test('one shop cannot see or change the products of another', async () => {
+  const a = await web.owner('shopa'), b = await web.owner('shopb');
+  const p = (await a('POST', '/api/products', shoe)).data;
+  assert.equal((await b('GET', '/api/products')).data.length, 0);
+  assert.equal((await b('PUT', `/api/products/${p._id}`, { ...shoe, name: 'Hacked' })).status, 404);
+  assert.equal((await b('DELETE', `/api/products/${p._id}`)).status, 404);
+  assert.equal((await a('GET', '/api/products')).data[0].name, 'Blue shoe');
+});
+
+test('a post the bot did not know can be linked to a product once', async () => {
+  const a = await web.owner('posts');
+  const p = (await a('POST', '/api/products', shoe)).data;
+  const post = await M.UnknownPost.create({ shop: p.shop, mediaId: 'post9' });
+  assert.equal((await a('GET', '/api/unknown-posts')).data.length, 1);
+  assert.equal((await a('POST', `/api/unknown-posts/${post._id}/link`, { productId: p._id })).status, 200);
+  assert.equal((await a('GET', '/api/unknown-posts')).data.length, 0);
+  assert.deepEqual((await a('GET', '/api/products')).data[0].igMediaIds, ['post9']);
+});
