@@ -35,3 +35,24 @@ test('login needs the right password, and does not say which part was wrong', as
   assert.deepEqual(wrong.data, nobody.data);
   assert.match((await web.call('POST', '/api/auth/logout')).cookie, /^kb=;/);
 });
+
+test('only a logged-in owner sees the shop, without its secrets', async () => {
+  assert.equal((await web.call('GET', '/api/me')).status, 401);
+  assert.equal((await web.call('GET', '/api/me', undefined, 'kb=made-up')).status, 401);
+  const owner = await web.owner('binu');
+  assert.deepEqual((await owner('GET', '/api/who')).data, { email: 'binu@example.com', role: 'owner', hasShop: true });
+  await M.Shop.updateOne({ name: 'binu' }, { 'payment.razorpayKeySecret': 'HIDDEN', 'payment.razorpayWebhookSecret': 'HIDDEN' });
+  const me = (await owner('GET', '/api/me')).data;
+  assert.equal(me.shop.name, 'binu');
+  assert.equal(me.shop.subscription.ok, true);
+  assert.equal(me.shop.payment.razorpayReady, true);
+  assert.ok(!JSON.stringify(me).includes('HIDDEN'));
+});
+
+test('a login without a shop cannot open shop pages', async () => {
+  const owner = await web.owner('noshop');
+  await M.User.updateOne({ email: 'noshop@example.com' }, { $unset: { shop: 1 } });
+  assert.equal((await owner('GET', '/api/me')).status, 403);
+  await M.User.deleteOne({ email: 'noshop@example.com' });
+  assert.equal((await owner('GET', '/api/me')).status, 401); // a deleted login stops working at once
+});
