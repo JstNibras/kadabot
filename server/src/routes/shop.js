@@ -62,6 +62,12 @@ shop.put('/products/:id', async (req, res) => {
   await UnknownPost.updateMany({ shop: req.shop._id, mediaId: { $in: d.igMediaIds } }, { resolved: true });
   res.json(await Product.findById(p._id));
 });
+shop.post('/products/:id/stock', async (req, res) => {
+  const { variantId, change } = z.object({ variantId: id, change: z.number().int().min(-100_000).max(100_000) }).parse(req.body);
+  const p = await Product.findOneAndUpdate(mine(req, { variants: { $elemMatch: { _id: variantId, available: { $gte: -change } } } }), { $inc: { 'variants.$.available': change } }, { returnDocument: 'after' });
+  if (!p) return bad(res, 409, 'Stock just changed, probably because of a new order. Check the new number.');
+  res.json({ product: p });
+});
 shop.delete('/products/:id', async (req, res) => {
   const r = await Product.updateOne(mine(req), { active: false, igMediaIds: [] });
   r.matchedCount ? res.json({ ok: true }) : bad(res, 404, 'Product not found');

@@ -39,3 +39,15 @@ test('a post the bot did not know can be linked to a product once', async () => 
   assert.equal((await a('GET', '/api/unknown-posts')).data.length, 0);
   assert.deepEqual((await a('GET', '/api/products')).data[0].igMediaIds, ['post9']);
 });
+
+test('stock goes up and down but never below zero, even when two people press at once', async () => {
+  const a = await web.owner('stock'), other = await web.owner('stock2');
+  const p = (await a('POST', '/api/products', shoe)).data;
+  const change = (who, by) => who('POST', `/api/products/${p._id}/stock`, { variantId: p.variants[0]._id, change: by });
+  assert.equal((await change(a, 2)).data.product.variants[0].available, 5);
+  assert.equal((await change(a, -6)).status, 409);
+  const both = await Promise.all([change(a, -3), change(a, -3)]);
+  assert.deepEqual(both.map((r) => r.status).sort(), [200, 409]);
+  assert.equal((await change(other, -1)).status, 409);
+  assert.equal((await a('GET', '/api/products')).data[0].variants[0].available, 2);
+});
