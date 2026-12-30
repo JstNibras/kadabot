@@ -1,8 +1,9 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { config, PLANS } from '../config.js';
-import { Shop, Product, UnknownPost, SHOP_SECRETS } from '../models.js';
+import { Shop, Product, Order, UnknownPost, SHOP_SECRETS } from '../models.js';
 import { planOf, subscriptionOk } from '../services/billing.js';
+import { encrypt } from '../services/util.js';
 
 export const shop = Router();
 const id = z.string().regex(/^[a-f\d]{24}$/i, 'Not found');
@@ -26,6 +27,36 @@ shop.get('/me', async (req, res) => {
     email: req.user.email, role: req.user.role, shop: view(s), plans: PLANS, demo: config.demo,
     setup: { instagramLogin: Boolean(config.meta.igAppId && config.meta.igAppSecret), razorpayWebhook: `${config.publicUrl}/webhooks/razorpay/${s._id}`, billing: Boolean(config.billing.keyId) },
   });
+});
+
+// ---------- Settings ----------
+shop.patch('/settings', async (req, res) => {
+  const d = z.object({
+    name: text(80).min(2), language: z.enum(['manglish', 'ml', 'en', 'auto']), botOn: z.boolean(),
+    info: z.object({ delivery: text(500), returns: text(500), location: text(500), hours: text(300) }).partial(),
+    faqs: z.array(z.object({ q: text(200).min(2), a: text(600).min(1) })).max(50),
+    shippingFee: z.number().int().min(0).max(100_000), lowStockAt: z.number().int().min(0).max(100),
+  }).partial().parse(req.body);
+  await Shop.updateOne({ _id: req.shop._id }, { $set: d });
+  res.json({ ok: true });
+});
+shop.put('/payment', async (req, res) => {
+  const d = z.object({
+    mode: z.enum(['demo', 'manual_upi', 'razorpay']), upiId: text(100).regex(/^[\w.-]+@[\w.-]+$/, 'UPI ID looks wrong').or(z.literal('')).optional(),
+    razorpayKeyId: text(60).optional(), razorpayKeySecret: text(100).optional(), razorpayWebhookSecret: text(100).optional(),
+  }).parse(req.body);
+  const s = await Shop.findById(req.shop._id).select(SHOP_SECRETS);
+  if (d.mode === 'demo' && !config.demo) return bad(res, 400, 'Demo payments are only for testing');
+  if (d.upiId !== undefined) s.payment.upiId = d.upiId;
+  if (d.razorpayKeyId) s.payment.razorpayKeyId = d.razorpayKeyId;
+  if (d.razorpayKeySecret) s.payment.razorpayKeySecret = encrypt(d.razorpayKeySecret);
+  if (d.razorpayWebhookSecret) s.payment.razorpayWebhookSecret = encrypt(d.razorpayWebhookSecret);
+  if (d.mode === 'manual_upi' && !s.payment.upiId) return bad(res, 400, 'Enter your UPI ID');
+  if (d.mode === 'razorpay' && !(s.payment.razorpayKeyId && s.payment.razorpayKeySecret && s.payment.razorpayWebhookSecret)) return bad(res, 400, 'Enter all three Razorpay values');
+  if (d.mode !== s.payment.mode && (await Order.exists({ shop: s._id, status: 'awaiting_payment' }))) return bad(res, 409, 'Some customers are paying right now. Try again in 20 minutes.');
+  s.payment.mode = d.mode;
+  await s.save();
+  res.json({ ok: true });
 });
 
 // ---------- Products and stock ----------

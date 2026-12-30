@@ -51,3 +51,23 @@ test('stock goes up and down but never below zero, even when two people press at
   assert.equal((await change(other, -1)).status, 409);
   assert.equal((await a('GET', '/api/products')).data[0].variants[0].available, 2);
 });
+
+test('shop settings: only known fields of the right kind are saved', async () => {
+  const a = await web.owner('settings');
+  assert.equal((await a('PATCH', '/api/settings', { shippingFee: 6000, info: { delivery: '3-5 divasam' }, faqs: [{ q: 'Gift wrap', a: 'Undu' }], role: 'platform' })).status, 200);
+  const { shop, role } = (await a('GET', '/api/me')).data;
+  assert.deepEqual([shop.shippingFee, shop.info.delivery, shop.faqs[0].a, role], [6000, '3-5 divasam', 'Undu', 'owner']);
+  assert.equal((await a('PATCH', '/api/settings', { name: { $ne: 1 } })).status, 400);
+});
+
+test('payment settings must be complete, and their secrets are saved encrypted', async () => {
+  const a = await web.owner('pays');
+  assert.equal((await a('PUT', '/api/payment', { mode: 'manual_upi' })).status, 400);
+  assert.equal((await a('PUT', '/api/payment', { mode: 'manual_upi', upiId: 'shop@upi' })).status, 200);
+  assert.equal((await a('PUT', '/api/payment', { mode: 'razorpay' })).status, 400);
+  assert.equal((await a('PUT', '/api/payment', { mode: 'razorpay', razorpayKeyId: 'id', razorpayKeySecret: 'SECRET1', razorpayWebhookSecret: 'SECRET2' })).status, 200);
+  const saved = await M.Shop.findOne({ name: 'pays' }).select(M.SHOP_SECRETS);
+  assert.ok(!JSON.stringify(saved).includes('SECRET'));
+  await M.Order.create({ shop: saved._id, number: 1, status: 'awaiting_payment' });
+  assert.equal((await a('PUT', '/api/payment', { mode: 'manual_upi' })).status, 409); // somebody is paying right now
+});
