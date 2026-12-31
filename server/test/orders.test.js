@@ -44,3 +44,32 @@ test('the owner can cancel a paid order until it is shipped', async () => {
   assert.equal((await orders.cancelPaid(shop._id, o._id)).status, 'cancelled');
   assert.equal((await stock(shoe, '8'))[0], 1);
 });
+
+const reason = async (conv) => (await M.Conversation.findById(conv._id)).needsReason || '';
+const pay = (o, extra) => orders.markPaid(o._id, { paymentId: 'p1', amount: o.total, provider: 'demo', ...extra });
+
+test('a payment confirms the order once; a repeated notice changes nothing, a second payment is flagged', async () => {
+  const { shop, shoe, conv, size } = await makeShop();
+  const o = await orders.createDraft(shop, conv, shoe, size('8'));
+  assert.equal((await pay(o, { amount: 100 })).result, 'wrong_amount');
+  assert.match(await reason(conv), /different amount/);
+  assert.equal((await pay(o)).result, 'paid');
+  assert.deepEqual(await stock(shoe, '8'), [0, 0]); // sold: no longer held
+  assert.equal((await pay(o)).result, 'already');
+  assert.equal((await pay(o, { paymentId: 'p2' })).result, 'paid_twice');
+  assert.match(await reason(conv), /paid twice/);
+  assert.deepEqual(await stock(shoe, '8'), [0, 0]);
+});
+
+test('a late payment is confirmed when the item is still there, and flagged when it is gone', async () => {
+  const { shop, shoe, conv, size } = await makeShop();
+  const first = await orders.createDraft(shop, conv, shoe, size('8'));
+  await orders.close(first._id, 'expired');
+  assert.equal((await pay(first)).result, 'paid');
+  const next = await orders.createDraft(shop, conv, shoe, size('7'));
+  await orders.close(next._id, 'expired');
+  await M.Product.updateOne({ _id: shoe._id, 'variants.label': '7' }, { 'variants.$.available': 0 });
+  const r = await pay(next, { paymentId: 'p3' });
+  assert.deepEqual([r.result, r.order.status], ['no_stock', 'paid_no_stock']);
+  assert.match(await reason(conv), /Return the money/);
+});
