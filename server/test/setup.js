@@ -30,7 +30,7 @@ export async function serve() {
     if (r.status !== 201) throw new Error(r.data.error);
     return (method, path, body) => call(method, path, body, r.cookie.split(';')[0]);
   };
-  return { call, owner, close: () => server.close() };
+  return { base, call, owner, close: () => server.close() };
 }
 
 /** A shop with one shoe: two of size 7, one of size 8, none of size 9. */

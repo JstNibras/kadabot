@@ -2,12 +2,15 @@ import express from 'express';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
 import { ZodError } from 'zod';
+import { config } from './config.js';
+import { pub } from './routes/public.js';
 import { auth, requireUser, requireShop } from './routes/auth.js';
 import { shop } from './routes/shop.js';
 
 export const app = express();
 app.set('trust proxy', 1);
-app.use(helmet());
+app.use(helmet({ contentSecurityPolicy: { directives: { 'img-src': ["'self'", 'data:', 'https:'], 'upgrade-insecure-requests': config.publicUrl.startsWith('https') ? [] : null } } }));
+app.use(pub); // before the JSON parser: webhook signatures will need the raw body
 app.use(cookieParser());
 app.use(express.json({ limit: '200kb' }));
 

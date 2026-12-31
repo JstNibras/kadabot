@@ -9,8 +9,9 @@ A customer shares a post or types a product name. KadaBot checks the stock, take
 ## Planned features
 
 - [x] Shop login, products, stock and settings (API)
-- [ ] Items held while a customer pays
-- [ ] Orders with demo, UPI and Razorpay payments
+- [x] Items held while a customer pays
+- [x] Orders with a demo payment page
+- [ ] UPI and Razorpay payments
 - [ ] Replies in the customer's own language, with or without AI
 - [ ] Instagram and WhatsApp messaging
 - [ ] Admin page for the shop owner
