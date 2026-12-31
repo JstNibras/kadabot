@@ -25,3 +25,22 @@ test('a draft order copies the price, adds delivery and holds the item for 15 mi
   assert.equal(await orders.createDraft(shop, conv, shoe, size('7')), null); // both are held now
   assert.deepEqual(await stock(shoe, '7'), [0, 2]);
 });
+
+test('closing an order returns the stock once, even when asked twice at the same time', async () => {
+  const { shop, shoe, conv, size } = await makeShop();
+  const o = await orders.createDraft(shop, conv, shoe, size('8'));
+  const both = await Promise.all([orders.close(o._id, 'cancelled'), orders.close(o._id, 'expired')]);
+  assert.equal(both.filter(Boolean).length, 1);
+  assert.deepEqual(await stock(shoe, '8'), [1, 0]);
+});
+
+test('the owner can cancel a paid order until it is shipped', async () => {
+  const { shop, shoe, conv, size } = await makeShop();
+  const o = await orders.createDraft(shop, conv, shoe, size('8'));
+  assert.equal(await orders.cancelPaid(shop._id, o._id), null); // not paid yet
+  await M.Order.updateOne({ _id: o._id }, { status: 'shipped' });
+  assert.equal(await orders.cancelPaid(shop._id, o._id), null);
+  await M.Order.updateOne({ _id: o._id }, { status: 'packed' });
+  assert.equal((await orders.cancelPaid(shop._id, o._id)).status, 'cancelled');
+  assert.equal((await stock(shoe, '8'))[0], 1);
+});

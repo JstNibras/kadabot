@@ -11,6 +11,7 @@ export async function reserve(productId, variantId, qty) {
   const r = await Product.updateOne(variantFilter(productId, variantId, { available: { $gte: qty } }), { $inc: { 'variants.$.available': -qty, 'variants.$.reserved': qty } });
   return r.modifiedCount === 1;
 }
+const giveBack = (o) => Product.updateOne(variantFilter(o.product, o.variantId), { $inc: { 'variants.$.available': o.qty, 'variants.$.reserved': -o.qty } });
 
 export async function createDraft(shop, conv, product, variant) {
   if (!(await reserve(product._id, variant._id, 1))) return null;
@@ -21,5 +22,19 @@ export async function createDraft(shop, conv, product, variant) {
     qty: 1, price: product.price, shippingFee: shop.shippingFee, total: product.price + shop.shippingFee,
     holdUntil: minutes(HOLD.draftMin),
   });
+  return order;
+}
+
+// Moves an open order to expired/cancelled and returns the stock. The status filter makes sure stock is returned only once.
+export async function close(orderId, status, from = OPEN) {
+  const order = await Order.findOneAndUpdate({ _id: orderId, status: { $in: from } }, { status }, { returnDocument: 'after' });
+  if (order) await giveBack(order);
+  return order;
+}
+
+// The owner cancels an order that was already paid but not shipped.
+export async function cancelPaid(shopId, orderId) {
+  const order = await Order.findOneAndUpdate({ _id: orderId, shop: shopId, status: { $in: ['paid', 'packed'] } }, { status: 'cancelled' }, { returnDocument: 'after' });
+  if (order) await Product.updateOne(variantFilter(order.product, order.variantId), { $inc: { 'variants.$.available': order.qty } });
   return order;
 }
