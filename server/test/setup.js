@@ -32,3 +32,13 @@ export async function serve() {
   };
   return { call, owner, close: () => server.close() };
 }
+
+/** A shop with one shoe: two of size 7, one of size 8, none of size 9. */
+export async function makeShop(extra = {}) {
+  const shop = await M.Shop.create({ name: 'Test Shop', payment: { mode: 'demo' }, shippingFee: 6000, ...extra });
+  const shoe = await M.Product.create({ shop: shop._id, name: 'Runner White', price: 149900, variants: [{ label: '7', available: 2 }, { label: '8', available: 1 }, { label: '9', available: 0 }] });
+  const conv = await M.Conversation.create({ shop: shop._id, channel: 'sim', customerId: 'c1' });
+  return { shop, shoe, conv, size: (label) => shoe.variants.find((v) => v.label === label) };
+}
+/** [for sale, held] */
+export const stock = async (p, label) => { const v = (await M.Product.findById(p._id)).variants.find((x) => x.label === label); return [v.available, v.reserved]; };
