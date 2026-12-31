@@ -71,3 +71,13 @@ test('payment settings must be complete, and their secrets are saved encrypted',
   await M.Order.create({ shop: saved._id, number: 1, status: 'awaiting_payment' });
   assert.equal((await a('PUT', '/api/payment', { mode: 'manual_upi' })).status, 409); // somebody is paying right now
 });
+
+test('the order list shows only the shop\'s own orders and can be filtered', async () => {
+  const a = await web.owner('orders'), b = await web.owner('orders2');
+  const shop = await M.Shop.findOne({ name: 'orders' });
+  await M.Order.create([{ shop: shop._id, number: 1, status: 'draft' }, { shop: shop._id, number: 2, status: 'paid' }]);
+  assert.equal((await a('GET', '/api/orders')).data.total, 2);
+  assert.deepEqual((await a('GET', '/api/orders?status=open')).data.list.map((o) => o.number), [1]);
+  assert.equal((await a('GET', '/api/orders?status=unknown')).status, 400);
+  assert.equal((await b('GET', '/api/orders')).data.total, 0);
+});

@@ -14,3 +14,14 @@ test('ten customers want the last pair at once: exactly one gets it', async () =
   assert.deepEqual(await stock(shoe, '7'), [2, 0]); // other sizes are not touched
   assert.equal(await orders.reserve(shoe._id, size('9')._id, 1), false);
 });
+
+test('a draft order copies the price, adds delivery and holds the item for 15 minutes', async () => {
+  const { shop, shoe, conv, size } = await makeShop();
+  const a = await orders.createDraft(shop, conv, shoe, size('7'));
+  const b = await orders.createDraft(shop, conv, shoe, size('7'));
+  assert.deepEqual([a.status, a.price, a.total, a.variantLabel, a.isTest], ['draft', 149900, 155900, '7', true]);
+  assert.equal(b.number, a.number + 1);
+  assert.ok(Math.abs(a.holdUntil - Date.now() - 900_000) < 2000);
+  assert.equal(await orders.createDraft(shop, conv, shoe, size('7')), null); // both are held now
+  assert.deepEqual(await stock(shoe, '7'), [0, 2]);
+});

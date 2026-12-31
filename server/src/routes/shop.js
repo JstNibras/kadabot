@@ -1,9 +1,10 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { config, PLANS } from '../config.js';
-import { Shop, Product, Order, UnknownPost, SHOP_SECRETS } from '../models.js';
+import { Shop, Product, Order, UnknownPost, ORDER_STATUS, SHOP_SECRETS } from '../models.js';
 import { planOf, subscriptionOk } from '../services/billing.js';
 import { encrypt } from '../services/util.js';
+import { OPEN } from '../services/orders.js';
 
 export const shop = Router();
 const id = z.string().regex(/^[a-f\d]{24}$/i, 'Not found');
@@ -115,4 +116,12 @@ shop.post('/unknown-posts/:id/link', async (req, res) => {
   post.resolved = true;
   await post.save();
   res.json({ ok: true });
+});
+
+// ---------- Orders ----------
+shop.get('/orders', async (req, res) => {
+  const q = z.object({ status: z.enum([...ORDER_STATUS, 'open']).optional(), page: z.coerce.number().int().min(1).max(10_000).default(1) }).parse(req.query);
+  const find = { shop: req.shop._id, ...(q.status && { status: q.status === 'open' ? { $in: OPEN } : q.status }) };
+  const [list, total] = await Promise.all([Order.find(find).sort('-createdAt').skip((q.page - 1) * 30).limit(30), Order.countDocuments(find)]);
+  res.json({ list, total, pages: Math.max(1, Math.ceil(total / 30)) });
 });
