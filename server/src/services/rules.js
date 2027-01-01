@@ -19,3 +19,61 @@ const RULES = [
 export function ruleIntent(text) {
   return RULES.find(([, re]) => re.test(text))?.[0] || null;
 }
+
+// Words that mean the same thing, so "ചെരുപ്പ് ഉണ്ടോ" finds a product called "Leather Sandal".
+const SAME = [
+  ['shoe', 'shoes', 'shoos', 'ഷൂ', 'ഷൂസ്'], ['sneaker', 'sneakers', 'സ്നീക്കർ'], ['sandal', 'sandals', 'chappal', 'cheruppu', 'cherupp', 'slipper', 'slippers', 'ചെരുപ്പ്', 'ചെരിപ്പ്', 'സാൻഡൽ'],
+  ['shirt', 'shirts', 'ഷർട്ട്'], ['tshirt', 'tshirts', 'tee', 'tees', 'ടീഷർട്ട്', 'ടിഷർട്ട്'], ['dress', 'dresses', 'uduppu', 'ഡ്രസ്', 'ഡ്രസ്സ്', 'ഉടുപ്പ്'], ['saree', 'sarees', 'സാരി'], ['churidar', 'chudidar', 'ചുരിദാർ'], ['kurti', 'kurta', 'കുർത്തി', 'കുർത്ത'],
+  ['pants', 'pant', 'jeans', 'പാന്റ്', 'ജീൻസ്'], ['mundu', 'മുണ്ട്'], ['bag', 'bags', 'ബാഗ്'], ['watch', 'watches', 'വാച്ച്'], ['ring', 'mothiram', 'മോതിരം'], ['necklace', 'chain', 'mala', 'മാല'], ['earring', 'earrings', 'kammal', 'കമ്മൽ'], ['bangle', 'bangles', 'vala', 'വള'],
+  ['black', 'karuppu', 'karutha', 'കറുപ്പ്', 'കറുത്ത', 'ബ്ലാക്ക്'], ['white', 'vella', 'velutha', 'വെള്ള', 'വെളുത്ത', 'വൈറ്റ്'], ['red', 'chuvappu', 'chuvanna', 'ചുവപ്പ്', 'ചുവന്ന'], ['blue', 'neela', 'നീല'], ['green', 'pacha', 'പച്ച'], ['yellow', 'manja', 'മഞ്ഞ'], ['brown', 'തവിട്ട്', 'ബ്രൗൺ'],
+].map((g) => new Set(g));
+const same = (word) => { const g = SAME.find((x) => x.has(word)); return g ? [word, ...g] : [word]; };
+
+const STOP = new Set('is this available do you have the a an in of for size rate price how much what undo undallo indo undoo ethra etra vila venam veno vendi ee ith ithu ithinte athu aa oru njan enikku enikk stock und please pls bro chetta chechi sir can i get want need buy order cheyyanam cheyyam ഉണ്ടോ ഉണ്ട് ഇത് ഈ വില വിലയെത്ര എത്ര എത്രയാ എത്രയാണ് വേണം ഒരു എനിക്ക് stockundo ondo onde und unde venamayirunnu kittumo tharamo parayamo collection kaanikku kaanikkamo show me your any stockil shop ano aano aanu model colour color'.split(' '));
+
+export function findProducts(text, products) {
+  const want = tokens(text).filter((t) => !STOP.has(t) && t.length > 1);
+  if (!want.length) return [];
+  const scored = products.map((p) => {
+    const name = tokens(p.name);
+    const all = new Set([...name, ...(p.keywords || []).flatMap(tokens)]);
+    const hits = want.filter((t) => same(t).some((s) => all.has(s)) || (t.length > 3 && [...all].some((x) => x.length > 3 && (x.startsWith(t) || t.startsWith(x)))));
+    // Matching the whole name beats matching a single common word.
+    return { p, score: hits.length + (name.every((n) => want.includes(n)) ? 0.5 : 0) };
+  }).filter((x) => x.score >= 1);
+  const top = Math.max(0, ...scored.map((x) => x.score));
+  return scored.filter((x) => x.score === top).map((x) => x.p);
+}
+
+const oneLetterOff = (a, b) => {
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  const [x, y] = [a.slice(i), b.slice(i)];
+  return x.slice(1) === y.slice(1) || x === y.slice(1) || x.slice(1) === y;
+};
+/** Spelling mistakes ("runer", "sandel"). Only good enough to ask "did you mean this?", never to assume it. */
+export function findSimilar(text, products) {
+  const want = tokens(text).filter((t) => !STOP.has(t) && t.length >= 5);
+  return products.filter((p) => [...tokens(p.name), ...(p.keywords || []).flatMap(tokens)].some((n) => n.length >= 5 && want.some((t) => t !== n && oneLetterOff(t, n))));
+}
+
+/** { exact } one clear variant, { some } several possible, { missing } a named size that does not exist. */
+export function findVariant(text, product, choosing = false) {
+  const said = new Set(tokens(text).flatMap(same));
+  const parts = (v) => tokens(v.label);
+  const full = product.variants.filter((v) => parts(v).every((t) => said.has(t)));
+  if (full.length === 1) return { exact: full[0] };
+  if (full.length > 1) {
+    const most = Math.max(...full.map((v) => parts(v).length));
+    const best = full.filter((v) => parts(v).length === most);
+    return best.length === 1 ? { exact: best[0] } : { some: best };
+  }
+  // Words shared by every variant (or by the product name) say nothing about which one is wanted.
+  const nameWords = new Set(tokens(product.name));
+  const some = product.variants.filter((v) => parts(v).some((t) => said.has(t) && !nameWords.has(t)));
+  if (some.length === 1) return { exact: some[0] };
+  if (some.length) return { some };
+  const named = text.match(/\bsize\s*[:-]?\s*(\d{1,3}(?:\.\d)?|xxs|xs|s|m|l|xl|xxl|xxxl|\dxl)\b/i)?.[1] || (choosing && text.trim().match(/^(\d{1,2}(?:\.\d)?|xxs|xs|s|m|l|xl|xxl|xxxl|\dxl)\b/i)?.[1]);
+  return named ? { missing: named.toUpperCase() } : {};
+}
