@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ruleIntent, findProducts, findSimilar, findVariant } from '../src/services/rules.js';
+import { ruleIntent, findProducts, findSimilar, findVariant, parseContact } from '../src/services/rules.js';
 
 test('common messages are understood without AI', () => {
   for (const [t, want] of [
@@ -35,4 +35,19 @@ test('the size or colour is picked out of a sentence', () => {
   assert.equal(findVariant('black undo', tee).some.length, 2);
   assert.deepEqual(findVariant('12', shoe), {}); // a bare number counts only while choosing a size
   assert.deepEqual(findVariant('12', shoe, true), { missing: '12' });
+});
+
+test('addresses in the ways people type them', () => {
+  const ok = (t, want) => { const r = parseContact(t); assert.deepEqual(r.missing, [], t); assert.equal(r.contact.address, want); assert.equal(r.contact.phone, '9000000001'); assert.equal(r.contact.pincode, '673001'); };
+  ok('Anu Test, Test House, Test Road, Kozhikode 673001, 9000000001', 'Test House, Test Road, Kozhikode');
+  ok('Name: Anu\nAddress: Test House, Test Road\nPin: 673 001\nPhone: +91 90000 00001', 'Test House, Test Road');
+  ok('Anu Test\n12/345 Test House\nNear Test School\nKozhikode - 673001\nMob 9000000001', '12/345 Test House, Near Test School, Kozhikode');
+});
+
+test('a part that was forgotten is asked for, and can be sent later', () => {
+  const first = parseContact('Anu Test, Test House, Test Road');
+  assert.deepEqual([first.missing, first.found], [['pincode', 'phone'], false]);
+  const second = parseContact('673001 9000000001', first.contact);
+  assert.deepEqual(second.missing, []);
+  assert.deepEqual(second.contact, { name: 'Anu Test', address: 'Test House, Test Road', pincode: '673001', phone: '9000000001' });
 });

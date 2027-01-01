@@ -77,3 +77,39 @@ export function findVariant(text, product, choosing = false) {
   const named = text.match(/\bsize\s*[:-]?\s*(\d{1,3}(?:\.\d)?|xxs|xs|s|m|l|xl|xxl|xxxl|\dxl)\b/i)?.[1] || (choosing && text.trim().match(/^(\d{1,2}(?:\.\d)?|xxs|xs|s|m|l|xl|xxl|xxxl|\dxl)\b/i)?.[1]);
   return named ? { missing: named.toUpperCase() } : {};
 }
+
+const LABEL = /^\s*(name|peru|per|address|addr|pin ?code|pin|phone|mobile|mob|ph|number|no|പേര്|വിലാസം|ഫോൺ)\s*[:=-]\s*/i;
+export function parseContact(text, old = {}) {
+  const c = { name: old.name, phone: old.phone, address: old.address, pincode: old.pincode };
+  let rest = text;
+  const phone = rest.match(/(?<!\d)(?:\+?91[\s-]?|0)?([6-9]\d{4}[\s-]?\d{5})(?!\d)/);
+  if (phone) { c.phone = phone[1].replace(/\D/g, ''); rest = rest.replace(phone[0], '\n'); }
+  const pin = rest.match(/(?<!\d)([1-9]\d{2}\s?\d{3})(?!\d)/);
+  if (pin) { c.pincode = pin[1].replace(/\s/g, ''); rest = rest.replace(pin[0], '\n'); }
+
+  const plain = [];
+  for (const line of rest.split('\n')) {
+    const label = line.match(LABEL)?.[1]?.toLowerCase();
+    const value = line.replace(LABEL, '').trim().replace(/^[,.\s-]+|[,\s-]+$/g, '');
+    if (/^(name|peru|per|പേര്)$/.test(label || '') && value) c.name = value;
+    else if (/^(address|addr|വിലാസം)$/.test(label || '') && value) c.address = value;
+    else if (value && !/^(pin ?code|pin|phone|mobile|mob|ph|number|no|kerala)?[:.\s-]*$/i.test(value)) plain.push(value.replace(/[\s,]*\b(pin ?code|pin|phone|mobile|mob|ph|number)\b[\s:.-]*$/i, ''));
+  }
+  let pieces = plain.join(', ').split(',').map((s) => s.trim()).filter(Boolean);
+  const nameLike = (s) => s.length >= 2 && !/\d/.test(s) && s.split(/\s+/).length <= 4;
+  if (!c.name && pieces.length && nameLike(pieces[0])) c.name = pieces.shift();
+  if (pieces.length) {
+    const more = pieces.join(', ');
+    // A short extra line completes the address already given; a long one replaces it.
+    if (!c.address) c.address = more;
+    else if (!plain.length || more.length < 8) c.address = `${c.address}, ${more}`;
+    else if (!old.address) c.address = `${c.address}, ${more}`;
+    else c.address = more;
+  }
+  const missing = [];
+  if (!c.name) missing.push('name');
+  if (!c.address || c.address.length < 8) missing.push('address');
+  if (!c.pincode) missing.push('pincode');
+  if (!c.phone) missing.push('phone');
+  return { contact: c, missing, found: Boolean(phone || pin) };
+}
