@@ -1,8 +1,8 @@
-import { Shop, Conversation, Message, Product, Order, Event, UnknownPost } from '../models.js';
+import { Shop, Conversation, Message, Product, Order, Event, Wait, UnknownPost } from '../models.js';
 import { HOLD } from '../config.js';
 import { words, detectLanguage, addressLines, rupees } from './replies.js';
 import { ruleIntent, findProducts, findSimilar, findVariant, parseContact, tokens } from './rules.js';
-import { send, optionLimit, sentParts } from './messenger.js';
+import { send, optionLimit, windowOpen, sentParts } from './messenger.js';
 import * as orders from './orders.js';
 import * as payments from './payments.js';
 import { subscriptionOk } from './billing.js';
@@ -122,7 +122,7 @@ async function showProduct(c, product, text = '', { priceAsked = false } = {}) {
   if (said.exact) return chooseVariant(c, product, said.exact);
   if (!inStock.length) {
     await c.log('sold_out', { product: product._id, label: 'all' });
-    return c.say(w.allSold(d), [opt(w.btn.human, 'HUMAN')]);
+    return c.say(w.allSold(d), [opt(w.btn.notify, `N:${product._id}:all`), opt(w.btn.human, 'HUMAN')]);
   }
   if (said.missing) {
     await c.log('sold_out', { product: product._id, label: said.missing });
@@ -230,6 +230,20 @@ async function stopOrder(c, order, status) {
   return true;
 }
 
+async function claimPaid(c, order) {
+  const { w, conv } = c;
+  if (order.status === 'payment_review') return c.say(w.review(orderData(order)));
+  if (order.payment.provider === 'manual_upi') {
+    await Order.updateOne({ _id: order._id, status: 'awaiting_payment' }, { status: 'payment_review' });
+    c.flag(`Order #${order.number}: customer says they paid. Check your UPI app and confirm.`);
+    conv.step = 'idle';
+    return c.say(w.review(orderData(order)));
+  }
+  const paid = await payments.findPayment(c.shop, order);
+  if (paid) return confirmPayment(c, order._id, { ...paid, provider: order.payment.provider });
+  return c.say(w.notPaidYet(orderData(order)), [opt(w.btn.debited, 'DEBITED'), opt(w.btn.retry, 'RETRY'), opt(w.btn.cancel, 'CANCEL')]);
+}
+
 async function confirmPayment(c, orderId, info) {
   const { result, order } = await orders.markPaid(orderId, info);
   const { conv, w } = c;
@@ -249,25 +263,33 @@ async function onTap(c, payload) {
   const { conv, w, shop } = c;
   const [kind, a, b] = payload.split(':');
   const isId = (x) => /^[a-f\d]{24}$/i.test(x || '');
+  if (['P', 'V', 'M', 'N'].includes(kind)) {
+    const product = isId(a) && (await Product.findOne({ _id: a, shop: shop._id, active: true }));
+    if (!product) return c.say(w.notUnderstood());
+    if (kind === 'P') return showProduct(c, product);
+    if (kind === 'M') {
+      const v = variantOptions(c, product, product.variants.filter((x) => x.available > 0), Number(b) || 0);
+      return c.say(`${w.otherOptions({ option: product.optionName })}\n${v.line}`, v.options);
+    }
+    if (kind === 'V') {
+      const variant = isId(b) && product.variants.id(b);
+      return variant ? chooseVariant(c, product, variant) : showProduct(c, product);
+    }
+    const list = b === 'all' ? product.variants : [isId(b) && product.variants.id(b)].filter(Boolean);
+    for (const v of list) await Wait.updateOne({ conversation: conv._id, variantId: v._id }, { shop: shop._id, product: product._id, label: v.label, status: 'waiting' }, { upsert: true });
+    return c.say(w.waitlist({ name: product.name, label: b === 'all' ? product.optionName : list[0]?.label }));
+  }
   if (kind === 'HUMAN') return handOver(c);
   if (kind === 'LIST') return showCatalog(c, Number(a) || 0);
+  const order = await activeOrder(conv);
   if (kind === 'ADDR') {
-    const order = await activeOrder(conv);
-    if (!order) return c.say(w.noOrder());
+    if (!order) return retry(c);
     if (order.status !== 'draft') return continueOrder(c, order);
     if (a === 'ok' && conv.contact?.address) { order.contact = conv.contact; return startPayment(c, order); }
     conv.contact = undefined;
     return askAddress(c, order);
   }
-  const product = ['P', 'V', 'M'].includes(kind) && isId(a) && (await Product.findOne({ _id: a, shop: shop._id, active: true }));
-  if (!product) return c.say(w.notUnderstood());
-  if (kind === 'M') {
-    const v = variantOptions(c, product, product.variants.filter((x) => x.available > 0), Number(b) || 0);
-    return c.say(`${w.otherOptions({ option: product.optionName })}\n${v.line}`, v.options);
-  }
-  const variant = kind === 'V' && isId(b) && product.variants.id(b);
-  if (variant) return chooseVariant(c, product, variant);
-  return showProduct(c, product);
+  return onOrderIntent(c, { PAID: 'paid', DEBITED: 'money_debited', FAILED: 'payment_failed', RETRY: 'retry', CANCEL: 'cancel' }[kind], order);
 }
 
 function handOver(c) {
@@ -276,9 +298,67 @@ function handOver(c) {
   return c.say(c.w.human());
 }
 
+async function retry(c) {
+  const last = c.conv.order && (await Order.findOne({ _id: c.conv.order, shop: c.shop._id }));
+  if (!last) return c.say(c.w.noOrder());
+  if (!['expired', 'cancelled'].includes(last.status)) return sayStatus(c, last);
+  const product = await Product.findOne({ _id: last.product, shop: c.shop._id, active: true });
+  const variant = product?.variants.id(last.variantId);
+  return variant ? chooseVariant(c, product, variant) : c.say(c.w.noOrder());
+}
+
+function sayStatus(c, o) {
+  return c.say(c.w.statusLine({ ...orderData(o), status: c.w.status[o.status], tracking: o.tracking }));
+}
+
+async function onOrderIntent(c, intent, order, asked = false) {
+  const { conv, w, shop } = c;
+  if (intent === 'retry') {
+    if (!order) return retry(c);
+    if (order.status !== 'awaiting_payment' || order.payment.provider === 'manual_upi') return continueOrder(c, order);
+    if (order.payment.attempts >= 5) { c.flag(`Order #${order.number}: payment keeps failing`); return c.say(w.human()); }
+    const paid = await payments.findPayment(shop, order);
+    if (paid) return confirmPayment(c, order._id, { ...paid, provider: order.payment.provider });
+    await payments.cancelLink(shop, order);
+    return startPayment(c, order);
+  }
+  if (order) {
+    if (intent === 'paid') return order.status === 'draft' ? continueOrder(c, order) : claimPaid(c, order);
+    if (intent === 'payment_failed') return order.status === 'draft' ? continueOrder(c, order) : c.say(w.payTrouble(), [opt(w.btn.debited, 'DEBITED'), opt(w.btn.retry, 'RETRY'), opt(w.btn.cancel, 'CANCEL')]);
+    if (intent === 'money_debited' && order.status !== 'draft') {
+      const paid = await payments.findPayment(shop, order).catch(() => null);
+      if (paid) return confirmPayment(c, order._id, { ...paid, provider: order.payment.provider });
+      // Keep the stock until the shop has checked.
+      await Order.updateOne({ _id: order._id, status: 'awaiting_payment' }, { status: 'payment_review' });
+      c.flag(`Order #${order.number}: customer says money was debited but no payment was seen. Check it.`);
+      return c.say(w.debited());
+    }
+    if (intent === 'cancel') {
+      if (order.status === 'payment_review') { c.flag(`Order #${order.number}: customer wants to cancel, but may have paid`); return c.say(w.cancelPaid()); }
+      if (!(await stopOrder(c, order, 'cancelled'))) return;
+      Object.assign(conv, { step: 'idle', order: undefined });
+      return c.say(w.cancelled(orderData(order)));
+    }
+  }
+  const latest = await Order.findOne({ shop: shop._id, conversation: conv._id }).sort('-createdAt');
+  if (intent === 'cancel') {
+    if (['paid', 'packed', 'shipped'].includes(latest?.status)) { c.flag(`Order #${latest.number}: customer wants to cancel a paid order`); return c.say(w.cancelPaid()); }
+    conv.step = 'idle';
+    return c.say(asked ? w.noOrder() : w.thanks());
+  }
+  if (intent === 'money_debited') {
+    c.flag(latest ? `Order #${latest.number}: customer says money was debited. Check it.` : 'Customer says money was debited, but has no order');
+    return c.say(w.debited());
+  }
+  if (!latest) return c.say(w.noOrder());
+  return sayStatus(c, latest);
+}
+
 // ---------- free text ----------
 
 async function onMedia(c) {
+  const order = await activeOrder(c.conv);
+  if (order?.status === 'awaiting_payment' && order.payment.provider === 'manual_upi') return claimPaid(c, order); // most likely the UPI screenshot
   c.flag('Customer sent a photo, video or voice message');
   return c.say(c.w.human());
 }
@@ -356,6 +436,10 @@ async function onIntent(c, intent, { text, order }) {
   if (intent === 'human') return handOver(c);
   if (intent === 'greeting') { conv.greeted = true; return c.say(w.greet({ shop: shop.name }), [opt(w.btn.catalog, 'LIST')]); }
   if (intent === 'thanks') return order ? continueOrder(c, order) : c.say(w.thanks());
+  if (['paid', 'payment_failed', 'money_debited', 'cancel', 'order_status'].includes(intent)) {
+    if (intent === 'order_status' && order) return continueOrder(c, order);
+    return onOrderIntent(c, intent, order, /cancel|ക്യാൻസൽ|റദ്ദ/i.test(text));
+  }
   // delivery, returns, location, hours: answered with the shop's own words
   if (shop.info?.[intent]) return answer(c, `${w.info[intent]}: ${shop.info[intent]}`, order);
   if (['delivery', 'returns', 'location', 'hours'].includes(intent)) {
@@ -381,3 +465,41 @@ async function withConversation(id, fn) {
 }
 
 export const paymentArrived = (order, info) => withConversation(order.conversation, (c) => confirmPayment(c, order._id, info));
+
+export const paymentFailed = (order) => withConversation(order.conversation, async (c) => {
+  if (await Order.exists({ _id: order._id, status: 'awaiting_payment' })) await onOrderIntent(c, 'payment_failed', await Order.findById(order._id));
+});
+
+export const paymentRejected = (order) => withConversation(order.conversation, async (c) => {
+  const o = await Order.findOneAndUpdate({ _id: order._id, status: 'payment_review' }, { status: 'awaiting_payment', holdUntil: minutes(HOLD.payMin), remindedAt: null }, { returnDocument: 'after' });
+  if (!o) return;
+  Object.assign(c.conv, { needsHuman: false, needsReason: '', step: 'pay' });
+  await c.say(c.w.notPaidYet(orderData(o)), [opt(c.w.btn.debited, 'DEBITED'), opt(c.w.btn.cancel, 'CANCEL')]);
+});
+
+export const cancelByOwner = (order) => withConversation(order.conversation, async (c) => {
+  const o = await Order.findById(order._id);
+  if (orders.OPEN.includes(o.status)) { if (!(await stopOrder(c, o, 'cancelled'))) return 'paid'; }
+  else if (!(await orders.cancelPaid(o.shop, o._id))) return 'too_late';
+  if (String(c.conv.order) === String(o._id)) Object.assign(c.conv, { step: 'idle', order: undefined });
+  const m = await c.say(c.w.cancelled(orderData(o)));
+  return { sent: !m.error };
+});
+
+export const orderMoved = (order) => withConversation(order.conversation, async (c) => ({ sent: !(await sayStatus(c, order)).error }));
+
+export async function notifyWaiting(shopId, productId) {
+  const product = await Product.findOne({ _id: productId, shop: shopId, active: true });
+  let told = 0;
+  for (const v of product?.variants.filter((x) => x.available > 0) || []) {
+    for (const wait of await Wait.find({ product: productId, variantId: v._id, status: 'waiting' }).sort('createdAt').limit(50)) {
+      await withConversation(wait.conversation, async (c) => {
+        const claimed = await Wait.findOneAndUpdate({ _id: wait._id, status: 'waiting' }, { status: windowOpen(c.conv) ? 'notified' : 'window_closed' }, { returnDocument: 'after' });
+        if (claimed?.status !== 'notified' || c.conv.mode !== 'bot') return;
+        told += 1;
+        await c.say(c.w.restocked({ name: product.name, label: v.label }), [opt(c.w.btn.order, `V:${product._id}:${v._id}`)]);
+      });
+    }
+  }
+  return told;
+}

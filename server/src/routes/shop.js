@@ -99,7 +99,8 @@ shop.post('/products/:id/stock', async (req, res) => {
   const { variantId, change } = z.object({ variantId: id, change: z.number().int().min(-100_000).max(100_000) }).parse(req.body);
   const p = await Product.findOneAndUpdate(mine(req, { variants: { $elemMatch: { _id: variantId, available: { $gte: -change } } } }), { $inc: { 'variants.$.available': change } }, { returnDocument: 'after' });
   if (!p) return bad(res, 409, 'Stock just changed, probably because of a new order. Check the new number.');
-  res.json({ product: p });
+  const told = change > 0 ? await bot.notifyWaiting(req.shop._id, p._id) : 0;
+  res.json({ product: await Product.findById(p._id), told });
 });
 shop.delete('/products/:id', async (req, res) => {
   const r = await Product.updateOne(mine(req), { active: false, igMediaIds: [] });
@@ -125,6 +126,34 @@ shop.get('/orders', async (req, res) => {
   const find = { shop: req.shop._id, ...(q.status && { status: q.status === 'open' ? { $in: OPEN } : q.status }) };
   const [list, total] = await Promise.all([Order.find(find).sort('-createdAt').skip((q.page - 1) * 30).limit(30), Order.countDocuments(find)]);
   res.json({ list, total, pages: Math.max(1, Math.ceil(total / 30)) });
+});
+
+shop.post('/orders/:id/confirm-payment', async (req, res) => {
+  const o = await Order.findOne(mine(req, { status: 'payment_review' }));
+  if (!o) return bad(res, 409, 'This order is no longer waiting for a payment check');
+  const result = await bot.paymentArrived(o, { paymentId: `manual_${o._id}`, amount: o.total, provider: o.payment.provider });
+  res.json({ result });
+});
+shop.post('/orders/:id/reject-payment', async (req, res) => {
+  const o = await Order.findOne(mine(req, { status: 'payment_review' }));
+  if (!o) return bad(res, 409, 'This order is no longer waiting for a payment check');
+  await bot.paymentRejected(o);
+  res.json({ ok: true });
+});
+const NEXT = { packed: ['paid'], shipped: ['paid', 'packed'], delivered: ['shipped'] };
+shop.post('/orders/:id/move', async (req, res) => {
+  const { status, tracking } = z.object({ status: z.enum(['packed', 'shipped', 'delivered']), tracking: text(200).optional() }).parse(req.body);
+  const o = await Order.findOneAndUpdate(mine(req, { status: { $in: NEXT[status] } }), { status, ...(tracking && { tracking }) }, { returnDocument: 'after' });
+  if (!o) return bad(res, 409, 'This order cannot move to that step');
+  res.json((await bot.orderMoved(o)) || { sent: false });
+});
+shop.post('/orders/:id/cancel', async (req, res) => {
+  const o = await Order.findOne(mine(req));
+  if (!o) return bad(res, 404, 'Order not found');
+  const r = await bot.cancelByOwner(o);
+  if (r === 'paid') return bad(res, 409, 'The customer had just paid, so the order is now confirmed instead');
+  if (r === 'too_late') return bad(res, 409, 'This order can no longer be cancelled');
+  res.json(r || { sent: false });
 });
 
 // ---------- Try the bot ----------

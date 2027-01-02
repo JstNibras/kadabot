@@ -111,3 +111,57 @@ test('size and price in one message, and two-part options', async () => {
   assert.deepEqual((await c.text('M')).options.map((o) => o.title), ['M / Black', 'M / White']);
   assert.match((await c.text('white M')).text, /M \/ White\) ningal/);
 });
+
+test('UPI by hand: customer says paid, owner confirms or rejects', async () => {
+  const { shop } = await makeShop({ payment: { mode: 'manual_upi', upiId: 'test@upi' } });
+  const c = customer(shop);
+  await c.post('post1'); await c.tap('7');
+  assert.match((await c.text(ADDRESS)).text, /test@upi/);
+  assert.match((await c.media('image')).text, /check cheyyukayanu/); // screenshot
+  let o = await c.order();
+  assert.equal(o.status, 'payment_review');
+  await bot.paymentRejected(o);
+  assert.equal((await c.order()).status, 'awaiting_payment');
+  await c.text('paid');
+  o = await c.order();
+  await bot.paymentArrived(o, { paymentId: 'manual', amount: o.total, provider: 'manual_upi' });
+  assert.equal((await c.order()).status, 'paid');
+  assert.equal((await c.conv()).needsHuman, false);
+});
+
+test('money debited but not seen: shop is told, stock stays held', async () => {
+  const { shop, shoe } = await makeShop();
+  const c = customer(shop);
+  await c.post('post1'); await c.tap('8'); await c.text(ADDRESS);
+  assert.match((await c.text('paisa poyi pakshe confirm aayilla')).text, /Vishamikkenda/);
+  assert.equal((await c.order()).status, 'payment_review');
+  assert.equal((await c.conv()).needsHuman, true);
+  assert.deepEqual(await stock(shoe, '8'), [0, 1]);
+});
+
+test('typing instead of tapping', async () => {
+  const { shop } = await makeShop();
+  const c = customer(shop);
+  assert.match((await c.text('hi')).text, /swagatham/);
+  assert.match((await c.text('runner white undo')).text, /Undallo/);
+  assert.match((await c.text('size 11 undo?')).text, /11 ithil illa/);
+  assert.match((await c.text('9')).text, /stock illa/);
+  assert.match((await c.text('7 mathi')).text, /maattivechittundu/);
+  assert.match((await c.text('delivery ethra divasam?')).text, /3-5 divasam/);
+  assert.match((await c.text('Anu')).text, /full address, 6 digit pincode, 10 digit/);
+  assert.match((await c.text('Test House, Test Road')).text, /pincode/);
+  assert.match((await c.text('673001 9000000001')).text, /\/pay\//);
+  assert.match((await c.text('venda')).text, /cancel cheythu/);
+  assert.equal((await c.order()).status, 'cancelled');
+});
+
+test('sold out: waiting list and restock message', async () => {
+  const { shop, shoe } = await makeShop();
+  const c = customer(shop);
+  await c.post('post1'); await c.text('9');
+  assert.match((await c.tap('Ariyikku 🔔')).text, /ariyikkam/);
+  await M.Product.updateOne({ _id: shoe._id, 'variants.label': '9' }, { $set: { 'variants.$.available': 2 } });
+  assert.equal(await bot.notifyWaiting(shop._id, shoe._id), 1);
+  assert.equal(await bot.notifyWaiting(shop._id, shoe._id), 0);
+  assert.match((await c.last()).text, /veendum stock vannu/);
+});

@@ -5,7 +5,7 @@ import { config } from '../config.js';
 import { Order } from '../models.js';
 import { rupees } from '../services/util.js';
 import { demoKey } from '../services/payments.js';
-import { paymentArrived } from '../services/bot.js';
+import { paymentArrived, paymentFailed } from '../services/bot.js';
 
 export const pub = Router();
 
@@ -30,7 +30,7 @@ pub.get('/pay/:id', async (req, res) => {
 pub.post('/pay/:id', express.urlencoded({ extended: false }), async (req, res) => {
   const o = await demoOrder(req, res);
   if (!o) return;
-  if (req.body.do === 'fail') return res.send(page('Payment failed (demo). Go back to the chat.'));
+  if (req.body.do === 'fail') { await paymentFailed(o); return res.send(page('Payment failed (demo). Go back to the chat.')); }
   const result = await paymentArrived(o, { paymentId: `demo_${o._id}`, amount: o.total, provider: 'demo' });
   res.send(page(result === 'no_stock' ? 'Paid, but the item is sold out. See the chat.' : 'Payment successful ✅ Go back to the chat.'));
 });

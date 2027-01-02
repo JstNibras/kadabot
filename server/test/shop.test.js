@@ -91,3 +91,17 @@ test('the owner can try the bot in a test chat', async () => {
   assert.deepEqual(messages.map((m) => m.from), ['customer', 'bot']);
   assert.match(messages[1].text, /₹500/);
 });
+
+test('the owner moves an order forward step by step, and the customer is told', async () => {
+  const a = await web.owner('moves'), b = await web.owner('moves2');
+  await a('POST', '/api/products', shoe);
+  await a('POST', '/api/sim', { text: 'blue shoe 8' });
+  const o = (await a('GET', '/api/orders')).data.list[0];
+  await M.Order.updateOne({ _id: o._id }, { status: 'payment_review', 'payment.provider': 'manual_upi' });
+  assert.equal((await b('POST', `/api/orders/${o._id}/confirm-payment`)).status, 409);
+  assert.equal((await a('POST', `/api/orders/${o._id}/confirm-payment`)).data.result, 'paid');
+  assert.equal((await a('POST', `/api/orders/${o._id}/move`, { status: 'delivered' })).status, 409);
+  assert.equal((await a('POST', `/api/orders/${o._id}/move`, { status: 'shipped', tracking: 'T1' })).data.sent, true);
+  assert.match((await a('GET', '/api/sim')).data.messages.at(-1).text, /T1/);
+  assert.equal((await a('POST', `/api/orders/${o._id}/cancel`)).status, 409); // already on its way
+});
