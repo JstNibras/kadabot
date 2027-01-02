@@ -1,8 +1,9 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { M, start, stop, makeShop, customer } from './setup.js';
+import { M, bot, start, stop, makeShop, customer, ADDRESS, stock } from './setup.js';
 
 before(start); after(stop);
+const pay = async (o, extra = {}) => bot.paymentArrived(o, { paymentId: 'p1', amount: o.total, provider: 'demo', ...extra });
 
 test('a shared post, a name or a list leads to the product with its real price and sizes', async () => {
   const { shop } = await makeShop();
@@ -44,4 +45,69 @@ test('Malayalam and English are detected in auto mode', async () => {
   assert.match((await customer(shop).text('ഈ shoe ഉണ്ടോ')).text, /ഉണ്ടല്ലോ/);
   assert.match((await customer(shop).text('is this shoe available')).text, /Yes, it's available/);
   assert.match((await customer(shop).text('ee shoe undo')).text, /Undallo/);
+});
+
+test('full order: post, size, address, payment, confirmed', async () => {
+  const { shop, shoe } = await makeShop();
+  const c = customer(shop);
+  let m = await c.post('post1');
+  assert.match(m.text, /Undallo.*Runner White/s);
+  assert.match(m.text, /1,499/);
+  assert.match(m.text, /automatic assistant/);
+  assert.deepEqual(m.options.map((o) => o.title), ['7', '8']); // 9 is sold out
+  m = await c.tap('8');
+  assert.match(m.text, /maattivechittundu/);
+  assert.deepEqual(await stock(shoe, '8'), [0, 1]);
+  m = await c.text(ADDRESS);
+  assert.match(m.text, /\/pay\//);
+  const o = await c.order();
+  assert.equal(o.status, 'awaiting_payment');
+  assert.deepEqual([o.contact.name, o.contact.phone, o.contact.pincode, o.contact.address], ['Anu Test', '9000000001', '673001', 'Test House, Test Road, Kozhikode']);
+  assert.equal(await pay(o), 'paid');
+  assert.match((await c.last()).text, /confirm aayi/);
+  assert.deepEqual(await stock(shoe, '8'), [0, 0]);
+});
+
+test('two customers tap the last pair together: only one gets it', async () => {
+  const { shop, shoe } = await makeShop();
+  const cs = Array.from({ length: 6 }, () => customer(shop));
+  await Promise.all(cs.map((c) => c.post('post1')));
+  await Promise.all(cs.map((c) => c.tap('8')));
+  assert.equal(await M.Order.countDocuments({ shop: shop._id }), 1);
+  assert.deepEqual(await stock(shoe, '8'), [0, 1]);
+});
+
+test('double tap makes one order; choosing another size returns the first', async () => {
+  const { shop, shoe } = await makeShop();
+  const c = customer(shop);
+  await c.post('post1'); const first = await c.last();
+  const tap = (i) => bot.handleIncoming({ shopId: shop._id, channel: 'sim', customerId: 'dt', text: '', payload: first.options[i].payload });
+  await Promise.all([tap(0), tap(0)]);
+  assert.deepEqual(await stock(shoe, '7'), [1, 1]);
+  await tap(1);
+  assert.deepEqual(await stock(shoe, '7'), [2, 0]);
+  assert.deepEqual(await stock(shoe, '8'), [0, 1]);
+});
+
+test('payment safety: wrong amount, repeated notice, paid twice', async () => {
+  const { shop, shoe } = await makeShop();
+  const c = customer(shop);
+  await c.post('post1'); await c.tap('7'); await c.text(ADDRESS);
+  const o = await c.order();
+  assert.equal(await pay(o, { amount: 100 }), 'wrong_amount');
+  assert.equal((await c.order()).status, 'awaiting_payment');
+  assert.equal((await c.conv()).needsHuman, true);
+  assert.equal(await pay(o), 'paid');
+  assert.equal(await pay(o), 'already');
+  assert.equal(await pay(o, { paymentId: 'other' }), 'paid_twice');
+  assert.deepEqual(await stock(shoe, '7'), [1, 0]);
+});
+
+test('size and price in one message, and two-part options', async () => {
+  const { shop } = await makeShop();
+  assert.match((await customer(shop).text('runner white size 7 venam')).text, /\(7\).*maattivechittundu/);
+  const c = customer(shop);
+  assert.match((await c.text('big tee rate ethra')).text, /vila ₹599/);
+  assert.deepEqual((await c.text('M')).options.map((o) => o.title), ['M / Black', 'M / White']);
+  assert.match((await c.text('white M')).text, /M \/ White\) ningal/);
 });

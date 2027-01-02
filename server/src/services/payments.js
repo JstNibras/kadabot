@@ -11,3 +11,11 @@ export async function createLink(shop, order) {
   if (!config.demo) throw new Error('Demo payments are off');
   return { linkId: `demo_${order._id}_${attempt}`, url: `${config.publicUrl}/pay/${order._id}?k=${demoKey(order._id)}`, attempt };
 }
+
+/** Asks the provider directly whether an order was paid. Demo and UPI payments have nobody to ask. */
+export async function findPayment() {
+  return null;
+}
+
+/** Stops an old link so the customer cannot pay twice. A demo link stops working by itself when its order closes. */
+export async function cancelLink() {}

@@ -64,3 +64,4 @@ export function customer(shop, channel = 'sim', customerId = `c${++n}`) {
     order: async () => M.Order.findOne({ conversation: (await conv())._id }).sort('-_id'),
   };
 }
+export const ADDRESS = 'Anu Test\nTest House, Test Road, Kozhikode\n673001\n9000000001';

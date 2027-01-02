@@ -1,9 +1,12 @@
-import { Shop, Conversation, Message, Product, Event, UnknownPost } from '../models.js';
-import { words, detectLanguage, rupees } from './replies.js';
-import { ruleIntent, findProducts, findSimilar, findVariant, tokens } from './rules.js';
+import { Shop, Conversation, Message, Product, Order, Event, UnknownPost } from '../models.js';
+import { HOLD } from '../config.js';
+import { words, detectLanguage, addressLines, rupees } from './replies.js';
+import { ruleIntent, findProducts, findSimilar, findVariant, parseContact, tokens } from './rules.js';
 import { send, optionLimit, sentParts } from './messenger.js';
+import * as orders from './orders.js';
+import * as payments from './payments.js';
 import { subscriptionOk } from './billing.js';
-import { withLock } from './util.js';
+import { withLock, minutes } from './util.js';
 
 const opt = (title, payload) => ({ title, payload });
 
@@ -76,6 +79,9 @@ async function reply(c, msg) {
   return onText(c, msg.text);
 }
 
+const activeOrder = (conv) => conv.order && Order.findOne({ _id: conv.order, shop: conv.shop, status: { $in: orders.OPEN } });
+const orderData = (o) => ({ no: o.number, name: o.productName, label: o.variantLabel, total: rupees(o.total), address: addressLines(o.contact) });
+
 // ---------- finding the product ----------
 
 async function onPost(c, post, text) {
@@ -113,6 +119,7 @@ async function showProduct(c, product, text = '', { priceAsked = false } = {}) {
   const d = { name: product.name, price: rupees(product.price), option: product.optionName };
 
   const said = text ? findVariant(text, product) : {};
+  if (said.exact) return chooseVariant(c, product, said.exact);
   if (!inStock.length) {
     await c.log('sold_out', { product: product._id, label: 'all' });
     return c.say(w.allSold(d), [opt(w.btn.human, 'HUMAN')]);
@@ -128,20 +135,138 @@ async function showProduct(c, product, text = '', { priceAsked = false } = {}) {
   return c.say(`${priceAsked ? w.price(d) : w.available(d)}\n${v.line}`, v.options);
 }
 
+// ---------- choosing a size, address, payment ----------
+
+async function chooseVariant(c, product, variant) {
+  const { shop, conv, w } = c;
+  conv.product = product._id;
+  await c.log('chose_variant', { product: product._id, label: variant.label });
+  const d = { name: product.name, label: variant.label, option: product.optionName };
+
+  // Tapping the same size twice must not make two orders.
+  const open = await activeOrder(conv);
+  if (open && String(open.variantId) === String(variant._id)) return continueOrder(c, open);
+  // An order being checked by the shop stays as it is. Any other open order is replaced.
+  if (open && open.status !== 'payment_review' && !(await stopOrder(c, open, 'cancelled'))) return; // it turned out to be paid
+  const order = await orders.createDraft(shop, conv, product, variant);
+  if (!order) {
+    await c.log('sold_out', { product: product._id, label: variant.label });
+    const fresh = await Product.findById(product._id);
+    const left = fresh.variants.filter((v) => v.available > 0);
+    const max = optionLimit(conv.channel) - 1;
+    conv.step = 'choose';
+    conv.order = undefined;
+    const notify = opt(w.btn.notify, `N:${product._id}:${variant._id}`);
+    if (!left.length) return c.say(w.variantSold(d), [notify]);
+    return c.say(`${w.variantSold(d)}\n${w.otherOptions(d)}\n${left.slice(0, max).map((v) => v.label).join('  ·  ')}`, [...left.slice(0, max).map((v) => opt(v.label, `V:${product._id}:${v._id}`)), notify]);
+  }
+  conv.order = order._id;
+  conv.step = 'address';
+  return askAddress(c, order);
+}
+
+function askAddress(c, order) {
+  const { conv, w, shop } = c;
+  const held = w.held({ ...orderData(order), min: HOLD.draftMin, ship: shop.shippingFee ? rupees(shop.shippingFee) : '' });
+  const saved = conv.contact;
+  if (saved?.name && saved.address && saved.pincode && saved.phone) {
+    return c.say(`${held.split('\n\n')[0]}\n\n${w.useSaved({ address: addressLines(saved) })}`, [opt(w.btn.yes, 'ADDR:ok'), opt(w.btn.change, 'ADDR:new'), opt(w.btn.cancel, 'CANCEL')]);
+  }
+  return c.say(held);
+}
+
+function continueOrder(c, order) {
+  if (order.status === 'draft') return askAddress(c, order);
+  if (order.status === 'payment_review') return c.say(c.w.review(orderData(order)));
+  return showPayment(c, order);
+}
+
+async function onAddress(c, order, text) {
+  const { conv, w } = c;
+  const { contact, missing } = parseContact(text, conv.contact?.toObject?.() || conv.contact);
+  conv.contact = contact;
+  if (missing.length) return c.say(w.needAddress({ missing: missing.map((m) => w.fields[m]).join(', ') }));
+  order.contact = contact;
+  return startPayment(c, order);
+}
+
+async function startPayment(c, order) {
+  const { shop, conv } = c;
+  // The hold may have run out while the customer was typing. Move it only if the order is still open.
+  const mode = shop.payment.mode;
+  let link = {};
+  try {
+    if (mode !== 'manual_upi') link = await payments.createLink(shop, order);
+    else if (!shop.payment.upiId) throw new Error('UPI ID is not set');
+  } catch (e) {
+    console.error('[payment link]', e.message);
+    c.flag(`Order #${order.number}: could not create the payment (${e.message})`);
+    await Order.updateOne({ _id: order._id }, { contact: order.contact, holdUntil: minutes(60) });
+    return c.say(c.w.human());
+  }
+  const updated = await Order.findOneAndUpdate({ _id: order._id, status: { $in: ['draft', 'awaiting_payment'] } }, {
+    status: 'awaiting_payment', contact: order.contact, holdUntil: minutes(HOLD.payMin), remindedAt: null,
+    'payment.provider': mode, 'payment.linkId': link.linkId, 'payment.url': link.url, 'payment.attempts': link.attempt || 1,
+  }, { returnDocument: 'after' });
+  if (!updated) return c.say(c.w.expired(orderData(order)), [opt(c.w.btn.order, 'RETRY')]);
+  conv.step = 'pay';
+  return showPayment(c, updated);
+}
+
+function showPayment(c, order) {
+  const { w, shop } = c;
+  const d = orderData(order);
+  if (order.payment.provider === 'manual_upi') return c.say(w.payUpi({ ...d, upi: shop.payment.upiId }), [opt(w.btn.paid, 'PAID'), opt(w.btn.cancel, 'CANCEL')]);
+  const min = Math.max(1, Math.round((order.holdUntil - Date.now()) / 60_000) - (HOLD.payMin - HOLD.linkMin));
+  return c.say(w.pay({ ...d, min, url: order.payment.url }), [opt(w.btn.failed, 'FAILED'), opt(w.btn.cancel, 'CANCEL')], { link: order.payment.url });
+}
+
+/** Looks for a payment, stops the link, returns stock. false = it was paid after all (already confirmed). */
+async function stopOrder(c, order, status) {
+  const paid = await payments.findPayment(c.shop, order);
+  if (paid) { await confirmPayment(c, order._id, { ...paid, provider: order.payment.provider }); return false; }
+  await payments.cancelLink(c.shop, order);
+  await orders.close(order._id, status);
+  return true;
+}
+
+async function confirmPayment(c, orderId, info) {
+  const { result, order } = await orders.markPaid(orderId, info);
+  const { conv, w } = c;
+  if (['paid', 'no_stock'].includes(result)) {
+    if (String(conv.order) === String(orderId)) conv.step = 'idle';
+    if (conv.needsHuman && conv.needsReason?.startsWith(`Order #${order.number}:`)) Object.assign(conv, { needsHuman: false, needsReason: '' });
+    if (result === 'no_stock') c.flag(`Order #${order.number}: paid late and stock is gone. Return the money or offer another item.`);
+    await c.say(result === 'paid' ? w.paid(orderData(order)) : w.lateNoStock(orderData(order)));
+  } else if (result === 'wrong_amount') c.flag(`Order #${order.number}: received a different amount than the total. Check the payment.`);
+  else if (result === 'paid_twice') c.flag(`Order #${order.number}: paid twice (${info.paymentId}). Return one payment.`);
+  return result;
+}
+
 // ---------- buttons ----------
 
 async function onTap(c, payload) {
-  const { w, shop } = c;
+  const { conv, w, shop } = c;
   const [kind, a, b] = payload.split(':');
   const isId = (x) => /^[a-f\d]{24}$/i.test(x || '');
   if (kind === 'HUMAN') return handOver(c);
   if (kind === 'LIST') return showCatalog(c, Number(a) || 0);
+  if (kind === 'ADDR') {
+    const order = await activeOrder(conv);
+    if (!order) return c.say(w.noOrder());
+    if (order.status !== 'draft') return continueOrder(c, order);
+    if (a === 'ok' && conv.contact?.address) { order.contact = conv.contact; return startPayment(c, order); }
+    conv.contact = undefined;
+    return askAddress(c, order);
+  }
   const product = ['P', 'V', 'M'].includes(kind) && isId(a) && (await Product.findOne({ _id: a, shop: shop._id, active: true }));
   if (!product) return c.say(w.notUnderstood());
   if (kind === 'M') {
     const v = variantOptions(c, product, product.variants.filter((x) => x.available > 0), Number(b) || 0);
     return c.say(`${w.otherOptions({ option: product.optionName })}\n${v.line}`, v.options);
   }
+  const variant = kind === 'V' && isId(b) && product.variants.id(b);
+  if (variant) return chooseVariant(c, product, variant);
   return showProduct(c, product);
 }
 
@@ -160,15 +285,21 @@ async function onMedia(c) {
 
 async function onText(c, text) {
   const { shop, conv, w } = c;
+  const order = await activeOrder(conv);
+  const parsed = conv.step === 'address' && order ? parseContact(text) : null;
+  if (parsed?.found) return onAddress(c, order, text);
+
   const products = await Product.find({ shop: shop._id, active: true }).limit(200);
   const current = conv.product && (await Product.findOne({ _id: conv.product, shop: shop._id, active: true }));
   if (current && conv.step === 'choose') {
     const v = findVariant(text, current, true);
-    if (v.some || v.missing) return showProduct(c, current, v.missing ? `size ${v.missing}` : text);
+    if (v.exact || v.some || v.missing) return v.exact ? chooseVariant(c, current, v.exact) : showProduct(c, current, v.missing ? `size ${v.missing}` : text);
   }
 
   const intent = ruleIntent(text);
-  if (intent) { const done = await onIntent(c, intent, { text }); if (done !== false) return; }
+  if (intent) { const done = await onIntent(c, intent, { text, order }); if (done !== false) return; }
+  // A clear question is never taken for a part of the address.
+  if (parsed && !QUESTION.test(text) && text.trim().length > 2) return onAddress(c, order, text);
 
   const hits = findProducts(text, products);
   const asksPrice = /\b(price|rate|vila|ethra|etra|how much)\b|വില|എത്ര/i.test(text);
@@ -196,7 +327,16 @@ function pick(c, products, title = c.w.pickProduct()) {
   return c.say(`${title}\n${list.map((p) => `• ${p.name} – ${rupees(p.price)}`).join('\n')}`, list.map((p) => opt(p.name, `P:${p._id}`)));
 }
 
+const QUESTION = /\?|\b(undo|undoo|aano|ano|pattumo|kittumo|cheyyumo|ethra|entha|enthu|engane|eppo|what|how|when|can|is|do)\b|ഉണ്ടോ|ആണോ|പറ്റുമോ|കിട്ടുമോ|എത്ര|എന്ത|എങ്ങനെ|എപ്പോ/i;
 const helpButtons = (c) => [opt(c.w.btn.catalog, 'LIST'), opt(c.w.btn.human, 'HUMAN')];
+
+/** Answers a side question without losing the order that is in progress. */
+function answer(c, text, order, options = []) {
+  const { w } = c;
+  if (order?.status === 'draft') return c.say(`${text}\n\n${w.pendingAddress({ no: order.number })}`, options);
+  if (order?.status === 'awaiting_payment') return c.say(`${text}\n\n${w.pendingPay({ no: order.number })}`, [opt(w.btn.failed, 'FAILED'), ...options]);
+  return c.say(text, options);
+}
 
 async function showCatalog(c, offset = 0) {
   const { shop, conv, w } = c;
@@ -210,14 +350,14 @@ async function showCatalog(c, offset = 0) {
   return c.say(`${w.catalog()}\n${cut.map((p) => `• ${p.name} – ${rupees(p.price)}`).join('\n')}`, options);
 }
 
-async function onIntent(c, intent, { text }) {
+async function onIntent(c, intent, { text, order }) {
   const { shop, conv, w } = c;
   if (intent !== 'thanks') conv.misses = 0;
   if (intent === 'human') return handOver(c);
   if (intent === 'greeting') { conv.greeted = true; return c.say(w.greet({ shop: shop.name }), [opt(w.btn.catalog, 'LIST')]); }
-  if (intent === 'thanks') return c.say(w.thanks());
+  if (intent === 'thanks') return order ? continueOrder(c, order) : c.say(w.thanks());
   // delivery, returns, location, hours: answered with the shop's own words
-  if (shop.info?.[intent]) return c.say(`${w.info[intent]}: ${shop.info[intent]}`);
+  if (shop.info?.[intent]) return answer(c, `${w.info[intent]}: ${shop.info[intent]}`, order);
   if (['delivery', 'returns', 'location', 'hours'].includes(intent)) {
     if (intent === 'hours') return false; // "open" is a common word, so let other rules or AI try
     await c.log('not_understood', { text: text.slice(0, 300) });
@@ -226,3 +366,18 @@ async function onIntent(c, intent, { text }) {
   }
   return false;
 }
+
+// ---------- called from outside the chat (webhooks, admin page, timers) ----------
+
+async function withConversation(id, fn) {
+  return withLock(`conv:${id}`, async () => {
+    const conv = await Conversation.findById(id);
+    if (!conv) return;
+    const shop = await Shop.findById(conv.shop);
+    const out = await fn(context(shop, conv));
+    await conv.save();
+    return out;
+  });
+}
+
+export const paymentArrived = (order, info) => withConversation(order.conversation, (c) => confirmPayment(c, order._id, info));
