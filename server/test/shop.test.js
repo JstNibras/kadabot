@@ -81,3 +81,13 @@ test('the order list shows only the shop\'s own orders and can be filtered', asy
   assert.equal((await a('GET', '/api/orders?status=unknown')).status, 400);
   assert.equal((await b('GET', '/api/orders')).data.total, 0);
 });
+
+test('the owner can try the bot in a test chat', async () => {
+  const a = await web.owner('tries');
+  await a('POST', '/api/products', shoe);
+  assert.deepEqual((await a('GET', '/api/sim')).data, { chat: null, messages: [] });
+  await a('POST', '/api/sim', { text: 'blue shoe undo' });
+  const { messages } = (await a('GET', '/api/sim')).data;
+  assert.deepEqual(messages.map((m) => m.from), ['customer', 'bot']);
+  assert.match(messages[1].text, /₹500/);
+});

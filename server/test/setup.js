@@ -6,6 +6,8 @@ process.env.ENCRYPTION_KEY = 'test-key';
 process.env.MONGO_URL = process.env.TEST_MONGO_URL || 'mongodb://127.0.0.1:27017/kadabot_test';
 
 export const M = await import('../src/models.js');
+export const bot = await import('../src/services/bot.js');
+export const { days, minutes } = await import('../src/services/util.js');
 
 export async function start() {
   await mongoose.connect(process.env.MONGO_URL, { serverSelectionTimeoutMS: 5000 });
@@ -33,12 +35,32 @@ export async function serve() {
   return { base, call, owner, close: () => server.close() };
 }
 
-/** A shop with one shoe: two of size 7, one of size 8, none of size 9. */
+/** A shop that answers in Manglish, with a shoe (two of size 7, one of size 8, none of size 9) and a T-shirt. */
 export async function makeShop(extra = {}) {
-  const shop = await M.Shop.create({ name: 'Test Shop', payment: { mode: 'demo' }, shippingFee: 6000, ...extra });
-  const shoe = await M.Product.create({ shop: shop._id, name: 'Runner White', price: 149900, variants: [{ label: '7', available: 2 }, { label: '8', available: 1 }, { label: '9', available: 0 }] });
-  const conv = await M.Conversation.create({ shop: shop._id, channel: 'sim', customerId: 'c1' });
-  return { shop, shoe, conv, size: (label) => shoe.variants.find((v) => v.label === label) };
+  const shop = await M.Shop.create({ name: 'Test Shop', language: 'manglish', payment: { mode: 'demo' }, shippingFee: 6000, info: { delivery: '3-5 divasam' }, subscription: { plan: 'growth', status: 'active', periodEnd: days(30) }, ...extra });
+  const shoe = await M.Product.create({ shop: shop._id, name: 'Runner White', price: 149900, keywords: ['shoe'], igMediaIds: ['post1'], variants: [{ label: '7', available: 2 }, { label: '8', available: 1 }, { label: '9', available: 0 }] });
+  const tee = await M.Product.create({ shop: shop._id, name: 'Big Tee', price: 59900, variants: [{ label: 'M / Black', available: 1 }, { label: 'M / White', available: 1 }, { label: 'L / Black', available: 1 }] });
+  const conv = await M.Conversation.create({ shop: shop._id, channel: 'sim', customerId: 'somebody' });
+  return { shop, shoe, tee, conv, size: (label) => shoe.variants.find((v) => v.label === label) };
 }
 /** [for sale, held] */
 export const stock = async (p, label) => { const v = (await M.Product.findById(p._id)).variants.find((x) => x.label === label); return [v.available, v.reserved]; };
+
+let n = 0;
+/** A pretend customer. */
+export function customer(shop, channel = 'sim', customerId = `c${++n}`) {
+  const conv = () => M.Conversation.findOne({ shop: shop._id, channel, customerId });
+  const last = async () => M.Message.findOne({ conversation: (await conv())._id }).sort('-_id');
+  const say = async (msg) => { await bot.handleIncoming({ shopId: shop._id, channel, customerId, text: '', ...msg }); return last(); };
+  return {
+    conv, last,
+    text: (text) => say({ text }), post: (mediaId, title) => say({ post: { mediaId, title } }), media: (media) => say({ media }),
+    async tap(title) {
+      const m = await last();
+      const o = m.options.find((x) => x.title === title);
+      if (!o) throw new Error(`No button "${title}". Buttons: ${m.options.map((x) => x.title)}\n${m.text}`);
+      return say({ text: title, payload: o.payload });
+    },
+    order: async () => M.Order.findOne({ conversation: (await conv())._id }).sort('-_id'),
+  };
+}

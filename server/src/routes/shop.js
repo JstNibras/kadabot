@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { config, PLANS } from '../config.js';
-import { Shop, Product, Order, UnknownPost, ORDER_STATUS, SHOP_SECRETS } from '../models.js';
+import { Shop, Product, Order, Conversation, Message, UnknownPost, ORDER_STATUS, SHOP_SECRETS } from '../models.js';
+import * as bot from '../services/bot.js';
 import { planOf, subscriptionOk } from '../services/billing.js';
 import { encrypt } from '../services/util.js';
 import { OPEN } from '../services/orders.js';
@@ -124,4 +125,16 @@ shop.get('/orders', async (req, res) => {
   const find = { shop: req.shop._id, ...(q.status && { status: q.status === 'open' ? { $in: OPEN } : q.status }) };
   const [list, total] = await Promise.all([Order.find(find).sort('-createdAt').skip((q.page - 1) * 30).limit(30), Order.countDocuments(find)]);
   res.json({ list, total, pages: Math.max(1, Math.ceil(total / 30)) });
+});
+
+// ---------- Try the bot ----------
+shop.post('/sim', async (req, res) => {
+  const d = z.object({ text: text(1000).default(''), payload: text(200).optional(), postId: text(100).optional() }).parse(req.body);
+  const customerId = `sim_${req.user._id}`;
+  await bot.handleIncoming({ shopId: req.shop._id, channel: 'sim', customerId, customerName: 'Test customer', text: d.text, payload: d.payload, post: d.postId && { mediaId: d.postId } });
+  res.json({ ok: true });
+});
+shop.get('/sim', async (req, res) => {
+  const conv = await Conversation.findOne({ shop: req.shop._id, channel: 'sim', customerId: `sim_${req.user._id}` });
+  res.json({ chat: conv, messages: conv ? (await Message.find({ conversation: conv._id }).sort('-_id').limit(100)).reverse() : [] });
 });
