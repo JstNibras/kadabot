@@ -1,6 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { M, bot, start, stop, makeShop, customer, ADDRESS, stock } from './setup.js';
+import { M, bot, start, stop, makeShop, customer, ADDRESS, stock, minutes } from './setup.js';
+import { runJobs, runHourly } from '../src/services/jobs.js';
 
 before(start); after(stop);
 const pay = async (o, extra = {}) => bot.paymentArrived(o, { paymentId: 'p1', amount: o.total, provider: 'demo', ...extra });
@@ -164,4 +165,66 @@ test('sold out: waiting list and restock message', async () => {
   assert.equal(await bot.notifyWaiting(shop._id, shoe._id), 1);
   assert.equal(await bot.notifyWaiting(shop._id, shoe._id), 0);
   assert.match((await c.last()).text, /veendum stock vannu/);
+});
+
+test('unpaid order: reminder, then expiry returns stock, then order again', async () => {
+  const { shop, shoe } = await makeShop();
+  const c = customer(shop);
+  await c.post('post1'); await c.tap('8'); await c.text(ADDRESS);
+  let o = await c.order();
+  await M.Order.updateOne({ _id: o._id }, { holdUntil: minutes(5) });
+  await runJobs(); await runJobs();
+  assert.equal(await M.Message.countDocuments({ text: /kittiyilla\. Kurachu/ }), 1);
+  await M.Order.updateOne({ _id: o._id }, { holdUntil: minutes(-1) });
+  await runJobs(); await runJobs();
+  assert.deepEqual(await stock(shoe, '8'), [1, 0]);
+  assert.match((await c.last()).text, /samayam kazhinju/);
+  const m = await c.tap('Order cheyyam');
+  assert.match(m.text, /address-ilekku thanne/); // address is remembered
+  await c.tap('Athe');
+  o = await c.order();
+  assert.equal(o.status, 'awaiting_payment');
+});
+
+test('late payment: confirmed when stock is there, flagged when it is not', async () => {
+  const { shop, shoe } = await makeShop();
+  const a = customer(shop), b = customer(shop);
+  await a.post('post1'); await a.tap('8'); await a.text(ADDRESS);
+  const oa = await a.order();
+  await M.Order.updateOne({ _id: oa._id }, { holdUntil: minutes(-1) });
+  await runJobs();
+  await b.post('post1'); await b.tap('8'); await b.text(ADDRESS);
+  assert.equal(await pay(oa), 'no_stock');
+  assert.equal((await a.conv()).needsHuman, true);
+  assert.equal(await pay(await b.order(), { paymentId: 'p2' }), 'paid');
+  assert.deepEqual(await stock(shoe, '8'), [0, 0]);
+
+  const c = customer(shop);
+  await c.post('post1'); await c.tap('7'); await c.text(ADDRESS);
+  const oc = await c.order();
+  await M.Order.updateOne({ _id: oc._id }, { holdUntil: minutes(-1) });
+  await runJobs();
+  assert.equal(await pay(oc, { paymentId: 'p3' }), 'paid');
+  assert.deepEqual(await stock(shoe, '7'), [1, 0]);
+});
+
+test('test chat reset puts stock back', async () => {
+  const { shop, shoe } = await makeShop();
+  const c = customer(shop);
+  await c.post('post1'); await c.tap('8'); await c.text(ADDRESS); await pay(await c.order());
+  await c.text('runner white'); await c.tap('7');
+  await bot.clearTest(await c.conv());
+  assert.deepEqual([await stock(shoe, '8'), await stock(shoe, '7')], [[1, 0], [2, 0]]);
+});
+
+test('time never runs out while the shop checks a payment, and a quiet chat goes back to the bot', async () => {
+  const { shop } = await makeShop({ payment: { mode: 'manual_upi', upiId: 'test@upi' } });
+  const c = customer(shop);
+  await c.post('post1'); await c.tap('7'); await c.text(ADDRESS); await c.text('paid');
+  await M.Order.updateOne({ _id: (await c.order())._id }, { holdUntil: minutes(-60) });
+  await runJobs();
+  assert.equal((await c.order()).status, 'payment_review');
+  await M.Conversation.updateOne({ _id: (await c.conv())._id }, { mode: 'human', needsHuman: false, lastMessageAt: minutes(-25 * 60) });
+  await runHourly();
+  assert.equal((await c.conv()).mode, 'bot');
 });

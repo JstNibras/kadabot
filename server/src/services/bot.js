@@ -488,6 +488,27 @@ export const cancelByOwner = (order) => withConversation(order.conversation, asy
 
 export const orderMoved = (order) => withConversation(order.conversation, async (c) => ({ sent: !(await sayStatus(c, order)).error }));
 
+export const expireOrder = (order) => withConversation(order.conversation, async (c) => {
+  const o = await Order.findOne({ _id: order._id, status: { $in: ['draft', 'awaiting_payment'] }, holdUntil: { $lte: new Date() } });
+  if (!o) return;
+  try {
+    if (!(await stopOrder(c, o, 'expired'))) return;
+  } catch (e) {
+    // Razorpay did not answer. Wait up to an hour rather than give away an item that may be paid for.
+    if (Date.now() - o.holdUntil < 3_600_000) return;
+    await orders.close(o._id, 'expired');
+  }
+  c.conv.step = 'idle';
+  if (windowOpen(c.conv) && c.conv.mode === 'bot') await c.say(c.w.expired(orderData(o)), [opt(c.w.btn.order, 'RETRY')]);
+});
+
+export const remind = (order) => withConversation(order.conversation, async (c) => {
+  const o = await Order.findOneAndUpdate({ _id: order._id, status: 'awaiting_payment', remindedAt: null }, { remindedAt: new Date() }, { returnDocument: 'after' });
+  if (!o || c.conv.mode !== 'bot') return;
+  const first = o.payment.provider === 'manual_upi' ? opt(c.w.btn.paid, 'PAID') : opt(c.w.btn.failed, 'FAILED');
+  await c.say(c.w.remind(orderData(o)), [first, opt(c.w.btn.debited, 'DEBITED'), opt(c.w.btn.cancel, 'CANCEL')]);
+});
+
 export async function notifyWaiting(shopId, productId) {
   const product = await Product.findOne({ _id: productId, shop: shopId, active: true });
   let told = 0;
@@ -502,4 +523,19 @@ export async function notifyWaiting(shopId, productId) {
     }
   }
   return told;
+}
+
+/** Deletes a test chat and puts the stock used by its orders back. */
+export async function clearTest(conv) {
+  return withLock(`conv:${conv._id}`, async () => {
+    for (const o of await Order.find({ conversation: conv._id, isTest: true })) {
+      if (orders.OPEN.includes(o.status)) await orders.close(o._id, 'cancelled');
+      else if (['paid', 'packed', 'shipped', 'delivered'].includes(o.status)) {
+        await Product.updateOne({ _id: o.product, 'variants._id': o.variantId }, { $inc: { 'variants.$.available': o.qty } });
+      }
+      await Order.deleteOne({ _id: o._id });
+    }
+    await Promise.all([Message, Event, Wait].map((M) => M.deleteMany({ conversation: conv._id })));
+    await Conversation.deleteOne({ _id: conv._id });
+  });
 }

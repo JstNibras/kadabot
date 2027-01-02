@@ -12,7 +12,9 @@ A customer shares a post or types a product name. KadaBot checks the stock, take
 - [x] Items held while a customer pays
 - [x] Orders with a demo payment page
 - [ ] UPI and Razorpay payments
-- [ ] Replies in the customer's own language, with or without AI
+- [x] Replies in the customer's own language, without AI
+- [x] Payment reminders, and stock returned when time runs out
+- [ ] Small talk, and AI for unusual questions
 - [ ] Instagram and WhatsApp messaging
 - [ ] Admin page for the shop owner
 - [ ] Monthly subscriptions, so one server can serve many shops

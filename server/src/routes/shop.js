@@ -167,3 +167,8 @@ shop.get('/sim', async (req, res) => {
   const conv = await Conversation.findOne({ shop: req.shop._id, channel: 'sim', customerId: `sim_${req.user._id}` });
   res.json({ chat: conv, messages: conv ? (await Message.find({ conversation: conv._id }).sort('-_id').limit(100)).reverse() : [] });
 });
+shop.delete('/sim', async (req, res) => {
+  const conv = await Conversation.findOne({ shop: req.shop._id, channel: 'sim', customerId: `sim_${req.user._id}` });
+  if (conv) await bot.clearTest(conv);
+  res.json({ ok: true });
+});
